@@ -60,8 +60,38 @@ struct UiState {
     capturing: Option<Slot>,
 }
 
+/// 采集区动态预览：实时显示"原始键位 → 映射键位"的关系，
+/// 两侧未采齐时用 … 占位；都采齐后提示可添加。
+/// 提示行默认显示操作说明，任一槽位有值即切换为预览。
+fn update_hint(hint: &nwg::Label, src: &Option<Combo>, dst: &Option<Combo>) {
+    let text = match (src, dst) {
+        (None, None) => {
+            "点\"采集\"后直接按组合键（修饰键按过即计入，如按 CapsLock 后再按 C；Esc 取消）。保存后立即生效。"
+                .to_string()
+        }
+        (Some(s), Some(d)) => {
+            format!("待添加：{} → {}（点\"添加映射\"后生效）", s.display(), d.display())
+        }
+        (Some(s), None) => format!("已采集 {} → …（请采集\"映射为\"）", s.display()),
+        (None, Some(d)) => format!("已采集 … → {}（请采集\"原始键位\"）", d.display()),
+    };
+    hint.set_text(&text);
+}
+
 fn run_ui(shared: Arc<AppShared>) -> Result<(), nwg::NwgError> {
     nwg::init()?;
+
+    // nwg 控件创建时若全局字体为 None，会 WM_SETFONT(NULL) → 控件回落到遗留
+    // SYSTEM 光栅字体，渲染发虚（用户反馈的"字体模糊"根源）。
+    // 全局设 Segoe UI（中文经 font-linking 回落 Microsoft YaHei UI），
+    // nwg 建字体用 CLEARTYPE_QUALITY。布局按 96dpi 固定像素设计，
+    // 未启用 nwg 的 high-dpi feature，字号即物理像素：12px ≈ 标准对话框 9pt。
+    let mut ui_font = nwg::Font::default();
+    nwg::Font::builder()
+        .family("Segoe UI")
+        .size(12)
+        .build(&mut ui_font)?;
+    nwg::Font::set_global_default(Some(ui_font));
 
     let mut window = Default::default();
     nwg::Window::builder()
@@ -129,7 +159,7 @@ fn run_ui(shared: Arc<AppShared>) -> Result<(), nwg::NwgError> {
 
     let mut hint = Default::default();
     nwg::Label::builder()
-        .text("点\"采集\"后直接按组合键（如先按住 CapsLock 再按 C；Esc 取消）。保存后立即生效。")
+        .text("点\"采集\"后直接按组合键（修饰键按过即计入，如按 CapsLock 后再按 C；Esc 取消）。保存后立即生效。")
         .size((620, 20))
         .position((12, 84))
         .parent(&window)
@@ -142,11 +172,24 @@ fn run_ui(shared: Arc<AppShared>) -> Result<(), nwg::NwgError> {
         .position((12, 110))
         .parent(&window)
         .flags(nwg::ListViewFlags::VISIBLE | nwg::ListViewFlags::SINGLE_SELECTION)
+        // 默认是 Simple（无列模式）：insert_column 静默无效、第二列文本不显示，
+        // 必须显式 Detailed（报表样式）才有"原始键位 | 映射为"的左右对照
+        .list_style(nwg::ListViewStyle::Detailed)
         .ex_flags(nwg::ListViewExFlags::GRID | nwg::ListViewExFlags::FULL_ROW_SELECT)
         .build(&mut list)?;
     list.set_headers_enabled(true);
-    list.insert_column("原始键位");
-    list.insert_column("映射为");
+    list.insert_column(nwg::InsertListViewColumn {
+        index: None,
+        fmt: None,
+        width: Some(300),
+        text: Some("原始键位".to_string()),
+    });
+    list.insert_column(nwg::InsertListViewColumn {
+        index: None,
+        fmt: None,
+        width: Some(300),
+        text: Some("映射为".to_string()),
+    });
 
     let mut add_btn = Default::default();
     nwg::Button::builder()
@@ -197,6 +240,7 @@ fn run_ui(shared: Arc<AppShared>) -> Result<(), nwg::NwgError> {
     nwg::AnimationTimer::builder()
         .parent(&window)
         .interval(std::time::Duration::from_millis(100))
+        .active(true) // nwg 默认 active:false，不启动则 OnTimerTick 永不触发，capture_rx 无人轮询
         .build(&mut timer)?;
 
     // 初始状态 = 拦截线程当前正在使用的映射
@@ -242,6 +286,7 @@ fn run_ui(shared: Arc<AppShared>) -> Result<(), nwg::NwgError> {
                         st.dst = None;
                         src_txt.set_text("（未采集）");
                         dst_txt.set_text("（未采集）");
+                        update_hint(&hint, &st.src, &st.dst);
                     } else {
                         status.set_text("请先采集原始键位和映射目标");
                     }
@@ -296,6 +341,7 @@ fn run_ui(shared: Arc<AppShared>) -> Result<(), nwg::NwgError> {
                                             dst_txt.set_text(&c.display());
                                         }
                                     }
+                                    update_hint(&hint, &st.src, &st.dst);
                                     status.set_text("采集完成");
                                 }
                                 CaptureMsg::Cancelled => {

@@ -1,109 +1,64 @@
-# nuna 会话交接文档（2026-11-17）
+# nuna 会话交接文档（2026-11-18 更新）
 
-> 交接背景：按键配置窗口（SharpKeys 式）功能已合入 master，但存在两个待修问题（见第二节）。
-> 接力环境要求：Windows + MSVC 构建工具链 + Interception 驱动。当前 master 停在 `548cc9f`。
+> 2026-11-17 首次交接 → 2026-11-18 完成一轮修复与实测（见第二节）。
+> 接力环境：Windows + MSVC 构建工具链 + Interception 驱动（本机均已就绪）。
+> master 停在 `90f68e4`，**本轮全部改动未提交**（等物理键盘回归通过后一并提交推送）。
 
 ## 一、项目现状
 
-- 仓库：`github.com:Xtreme-Light/nuna`，分支 master，HEAD `548cc9f`
-- 功能：CapsLock 组合键增强工具。Interception 驱动层拦截 → 映射表变换注入 → 托盘常驻；支持 SharpKeys 式按键采集配置
+- 仓库：`github.com:Xtreme-Light/nuna`，分支 master，HEAD `90f68e4`
+- 功能：CapsLock 组合键增强工具。Interception 驱动层拦截 → 映射表变换注入 → 托盘常驻；SharpKeys 式按键采集配置
 - 发布机制（`.github/workflows/release.yml`）：
   - push master（非 md/docs 改动）→ 构建，产物在 Actions Artifacts
-  - push `v*` 标签 → 自动创建 GitHub Release 并附 zip（发版：改 Cargo.toml 版本 → `git tag v0.2.0` → push tag）
+  - push `v*` 标签 → 自动创建 GitHub Release 并附 zip
   - 支持 Actions 页面 `workflow_dispatch` 手动触发
 
 ### 模块结构
 
 | 文件 | 职责 |
 |---|---|
-| `src/main.rs` | 入口；`AppShared` 共享状态（mappings / capture 通道 / ui_open）；拦截引擎：映射表驱动 + DOWN/UP 严格配对（`InjectedKey` 表）+ 修饰键 flush + 采集模式；panic 全局弹窗钩子 |
-| `src/mapping.rs` | 映射模型 `KeyMapping`（原始组合→目标组合，各=修饰键位集+扫描码+E0）；修饰键位常量 `M_*`；默认 17 条映射；`config.json` 读写；按键中文名（`combo_display`） |
-| `src/config_ui.rs` | 按键配置窗口（native-windows-gui 1.0.13，独立线程）：采集/列表/增删/恢复默认/保存并应用 |
+| `src/main.rs` | 入口；`AppShared` 共享状态；拦截引擎：映射表驱动 + DOWN/UP 严格配对（`InjectedKey`）+ 修饰键 flush + **采集会话（粘性修饰键 + 继承 held_mods）**；panic 弹窗钩子 |
+| `src/mapping.rs` | 映射模型 `KeyMapping`；`M_*` 修饰键位常量；默认 17 条；`config.json` 读写；`combo_display` |
+| `src/config_ui.rs` | 配置窗口（nwg 1.0.13，独立线程）：采集/列表(Detailed两列)/增删/恢复默认/保存并应用；**全局字体 Segoe UI 12px**；**动态关系预览 update_hint** |
+| `src/driver_setup.rs` | **傻瓜式驱动安装**：内嵌 install-interception.exe（include_bytes），无驱动时弹窗→runas 提权安装→提示重启 |
 | `src/tray/mod.rs` | tao 事件循环 + 托盘图标；菜单：按键配置 / 退出 |
-| `build.rs` | embed-manifest 内嵌应用程序清单（comctl32 v6 依赖，必须，见下文坑 5） |
-| `src/keys/`、`src/oscode/` | 早期遗留的 VK/OSCode 表，基本未使用，可不动 |
+| `build.rs` | embed-manifest 内嵌应用程序清单（comctl32 v6 + PerMonitorV2 + UTF-8），勿删 |
+| `examples/rawdump.rs` | 驱动层原始扫描码转储（诊断工具，需 interception.dll 同目录） |
+| `script/test_capture.ps1` | UIA 自动点采集+读文本框（注意：SendInput 不经过驱动层，测不了拦截路径） |
+| `docs/ROADMAP.md` | 路线图（LLHOOK 双模式、一键安装器、远程兜底手动配键等） |
 
-### 数据流
+## 二、2026-11-18 已完成的修复（均已实测，待提交）
 
-托盘点"按键配置" → `config_ui::open(shared)` 起线程开 nwg 窗口 → 点"采集"置 `capture_on=true` →
-拦截线程吞掉所有按键、修饰键只记状态，首个非修饰键按下时经 `capture_tx` 上报 `CaptureMsg::Combo` 并自动退出采集 →
-窗口 AnimationTimer 轮询 `capture_rx` 更新文本框 → "添加映射" → "保存并应用" 写 `config.json` 并替换 `shared.mappings`（即时生效）。
+| # | 问题 | 根因 | 修复 | 状态 |
+|---|---|---|---|---|
+| 1 | 配置窗口"采集"无反应 | nwg `AnimationTimer` 默认 `active:false`，tick 从未触发 | `.active(true)` | ✅ 实测通过 |
+| 2 | 配置窗口字体模糊 | exe 清单正常（RT_MANIFEST ID=1 含 permonitorv2，已验证）；真凶是 nwg 控件 `WM_SETFONT(NULL)` 回落 SYSTEM 光栅字体 | 窗口线程设全局 Segoe UI 12px | ✅ 无再诉模糊 |
+| 3 | 采集 Caps+C 只显示 C | ①点按 Caps 松开后位被清（用户习惯：点按后停顿数秒再按主键）②会话不继承点按钮时已按住的修饰键 | 采集会话粘性集合：DOWN 置位 UP 不清 + 会话起点继承 held_mods | ✅ 实测显示 "Caps + C" |
+| 4 | 列表只显示一列"原始键位" | nwg ListView 默认 `Simple` 样式，`insert_column` 静默无效、第二列文本不渲染 | builder 显式 `.list_style(Detailed)` + 两列各 300px | ✅ 已部署（用户未最终确认显示效果） |
+| 5 | 驱动安装要手动敲命令 | install-interception.exe 内嵌 .sys，可整体打进 exe | `driver_setup.rs`：无驱动→弹窗→释放到 %TEMP%→runas `/install`→等待退出码→提示重启 | ✅ 端到端实测（Oblita 键盘/鼠标服务 RUNNING） |
 
-## 二、已知问题与待办（按优先级）
+附带改进：采集区提示行动态预览（`Caps + C → Ctrl + C`）；采集全链路日志（`[采集] 会话开始/修饰键/主键`，写 stdout）；打包 zip 同步更新。
 
-### 1.【bug·根因已定位】配置窗口"采集"无反应 —— 一行修复
+## 三、剩余待办（下次会话，物理键盘环境）
 
-- 现象：点"采集"后按组合键，界面无任何反应（采集文本一直停在"请按下组合键…"）
-- 根因：`src/config_ui.rs` 中 `AnimationTimer` 的 builder 没设 `active`，**nwg 默认 `active: false`，定时器从未启动**，`OnTimerTick` 不触发，`capture_rx` 没人轮询
-- 修复（已核实 nwg 1.0.13 源码，事件派发路径本身没问题：tick 以 `ControlHandle::Timer(hwnd, id)` 送达 `full_bind_event_handler`，`handle == timer` 比较有效）：
-
-```rust
-nwg::AnimationTimer::builder()
-    .parent(&window)
-    .interval(std::time::Duration::from_millis(100))
-    .active(true)          // <-- 补这一行
-    .build(&mut timer)?;
-```
-
-- 注意：本修复**尚未提交**（按"本地测试通过再推"的约定），接力时先改这里再构建
-
-### 2.【bug·待验证】配置窗口字体模糊
-
-- 现象：产物 `windows-build-548cc9f...` 的配置窗口字体模糊（用户反馈）
-- 分析：`build.rs` 用 embed-manifest 默认清单（含 Common-Controls v6 + **PerMonitorV2 DPI 感知** + UTF-8 代码页），有它渲染应是清晰的；模糊疑似进程仍被系统 DPI 位图拉伸 → 清单可能没真正编进 exe
-- 本地构建后先验证清单是否在 exe 里：
-
-```powershell
-# exe 字节里搜清单内容（嵌入式清单是明文 XML）
-Select-String -Path .\nuna.exe -Pattern "Common-Controls" -Quiet   # 应返回 True
-```
-
-- 若清单缺失：查 build.rs 的 `embed_manifest()` 调用是否随 release/LTO 生效（embed-manifest 1.5.1，emit 的 link arg 形式）
-- 若清单在但还模糊：进程实际 DPI 上下文问题，可在任务管理器"详细信息"加"DPI 感知"列确认；必要时窗口按 `WM_DPICHANGED`/`GetDpiForWindow` 缩放控件
-
-### 3. MSVC 环境本地构建与打包
-
-```powershell
-cargo test                 # mapping.rs 有单测：默认17条/序列化往返/显示名/配对
-cargo build --release
-# 打包 = 3 样东西放同一目录：
-#   target/release/nuna.exe
-#   Interception/library/x64/interception.dll   （exe 动态链接，必须同目录）
-#   Interception/ 整个目录（驱动安装器，给没装驱动的机器）
-```
-
-### 4. 功能回归清单
-
-- [ ] 托盘出现熊猫图标；菜单"按键配置"能开窗、重复点击不开第二窗
-- [ ] 采集：原始键位 Caps+C → 显示"Caps + C"；映射为 Ctrl+C；Esc 取消生效
-- [ ] 添加 → 列表出现；删除选中；恢复默认（17 条）
-- [ ] 保存并应用 → exe 同目录生成 `config.json`，映射立即生效；重启后读取自定义配置
+- [ ] 列表两列显示效果最终确认（用户开窗看一眼）
+- [ ] 添加→保存并应用→`config.json` 落盘→重启读回
 - [ ] 采集期间按键完全被吞（Caps 不切换大小写锁定）
-- [ ] 影子按键回归：caps+C 后**先松 caps 再松 C**；caps+方向移动中松 caps；云桌面/远程桌面里重复
-- [ ] 真实修饰键映射（如 Ctrl+X→Home）：命中时不会变成 Ctrl+Home（抵消/恢复逻辑），任意松开顺序不卡键
-- [ ] 界面清晰度（问题 2）
+- [ ] 影子按键：caps+C 后先松 caps 再松 C；caps+方向移动中松 caps
+- [ ] 真实修饰键映射（Ctrl+X→Home）抵消/恢复、任意松开顺序
+- [ ] 全部通过后：提交推送（问题1/2 + 粘性采集 + Detailed列表 + driver_setup + ROADMAP + 本文档）
 
-## 三、环境与历史坑（已排查过，勿重复劳动）
+## 四、重要结论与环境（勿重复踩坑）
 
-1. **Interception 驱动**：服务名是 `keyboard` 和 `mouse`（不是 `interception`），驱动文件 `system32\drivers\keyboard.sys`+`mouse.sys`（Oblita 签名）。设备 `\\.\interception00`~`09` **普通权限**可打开，程序无需管理员。已装驱动机器**不要再跑 install-interception**（文件被运行中的驱动占用，会报 `Could not write to \system32\drivers`）
-2. `nuna.exe` 动态链接 `interception.dll`（来自 interception-sys），**必须同目录**；CI 打包已处理（zip 根目录 exe+dll，Interception 目录附驱动安装器）
-3. 托盘图标已 `include_bytes!` 内嵌；早期版本用 `CARGO_MANIFEST_DIR` 编译期路径在 CI 产物上闪退（0xC0000409），勿回退
-4. 有全局 panic 弹窗钩子（`fatal_dialog`），GUI 下任何 panic 可见；`panic="abort"` + `windows_subsystem="windows"`
-5. `GetWindowSubclass` 启动报错 = exe 未内嵌 comctl32 v6 清单（nwg 子类化 API 只在 v6），`build.rs` 已修，勿删
-6. 原测试机（本机）**无 MSVC**（安装被中止），装了 rustup + gnu 工具链：只能 `cargo check`（gnu 链接 windows 系列 crate 的 raw-dylib 需要 dlltool，自带 shim 起不来）
-7. 网络：12334 本地代理时开时关。代理挂了 git push 失败时用 443 直连：
-   `git -c core.sshCommand="ssh -o ProxyCommand=none -o HostName=ssh.github.com -o Port=443" push origin master`
-   GitHub API 直连也时断时续，浏览器或 curl 加 `-x http://127.0.0.1:12334`（代理开着时）
+1. **本机环境已就绪**：MSVC(VS18 BuildTools) + rustup(stable-msvc) + RsProxy 镜像（`~/.cargo/config.toml`、`~/.bashrc`）；Interception 驱动已装（服务 `keyboard`/`mouse` RUNNING，勿重跑安装器）
+2. **UU远程（网易）下 CapsLock 采集不到是客户端行为**：远程客户端对切换态键做状态同步，同步一致时不向远端发按键 → 驱动层收不到。普通键（C/Ctrl）走 VHF 虚拟键盘正常。**采集类测试必须在物理键盘直连时做**
+3. **SendInput 不经过 Interception 驱动层**（win32k 软件注入在 class driver 之上）——自动化测试注入的键 nuna 看不到；驱动层取证用 `examples/rawdump.exe`（先停 nuna 避免双上下文争食）
+4. Interception 多上下文会争抢事件：nuna 运行时 rawdump 可能收不到——诊断时先 taskkill nuna
+5. 历史坑仍然有效：托盘图标已内嵌勿回退；`build.rs` 清单勿删；映射匹配是精确匹配（`src_mods == held_mods`）；影子按键 DOWN/UP 配对机制勿破坏（main.rs 注释）
+6. 采集会话粘性语义：会话起点继承 held_mods + 会话内 DOWN 过即计入（UP 不清）；Esc 取消作废。`modifier_bit`：(0x3A,false)=Caps、右Ctrl/右Alt/Win=E0 扩展码
+7. 网络：12334 本地代理时开时关；代理挂了走 443 直连（见 git status 命令记录）
 
-## 四、关键设计决策（改动前先读）
-
-- **映射匹配是精确匹配**：`src_mods == held_mods`（不是子集匹配）。旧写死逻辑是"只要按着 Caps 就触发"；现在 `Shift+Caps+H` 不会触发 `Caps+H`，需要变体就单独采集一条
-- **影子按键修复的核心机制勿破坏**（详见 main.rs 注释）：注入 DOWN 时成对记录 UP 序列；源修饰键松开立即 flush 相关注入条目；真实修饰键组合命中时先抵消抬起、释放时按需恢复按下
-- 扫描码表示法：右Ctrl=`0x1D+E0`、右Alt=`0x38+E0`、Win=`0x5B/0x5C+E0`、方向/编辑键=小键盘码+E0（如 ←=`0x4B+E0`）；采集记录的 `(code, ext)` 可直接原样注入
-- 配置窗口 nwg 独立线程 + 主线程 tao 托盘循环并存，互不干扰；`ui_open` 原子标志防重复开窗；窗口关闭时强制 `capture_on=false`（防键盘被一直吞）
-- `config.json`：`{"version":1,"mappings":[...]}`，exe 同目录（便携友好）；损坏时回退默认并弹窗告知
-
-## 五、近期提交索引
+## 五、提交索引（历史）
 
 | 提交 | 内容 |
 |---|---|
@@ -114,3 +69,4 @@ cargo build --release
 | `2b751bd` | SharpKeys 式按键配置窗口 + 拦截引擎映射表化 |
 | `32f5c9b` | workflow_dispatch 手动触发 |
 | `548cc9f` | build.rs 内嵌清单修 GetWindowSubclass 启动失败 |
+| `90f68e4` | 本交接文档首版 |

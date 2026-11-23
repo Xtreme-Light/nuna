@@ -8,6 +8,7 @@
 
 // 导入模块
 mod config_ui;
+mod driver_setup;
 mod keys;
 mod mapping;
 mod oscode;
@@ -146,19 +147,10 @@ fn keyboard_interceptor(exit_rx: Receiver<()>, shared: Arc<AppShared>) -> Result
     }
 
     // 初始化 Interception 驱动
-    // 若驱动未安装则弹窗提示用户安装方法（返回 Err 由线程统一弹窗）
+    // 若驱动未安装则进入傻瓜式引导：弹窗确认 → UAC 提权自动安装 → 提示重启
     let intercept = match Interception::new() {
         Some(intercept) => intercept,
-        None => {
-            return Err(anyhow::anyhow!(
-                "未找到 interception 驱动（本机未安装或未重启生效）。\n\
-                 安装步骤：\n\
-                 1. 下载 https://github.com/oblitum/Interception\n\
-                 2. 使用管理员权限打开命令行工具\n\
-                 3. 在 interception 所在文件夹运行 install-interception /install\n\
-                 4. 重启电脑生效"
-            ));
-        }
+        None => crate::driver_setup::offer_install_and_exit(),
     };
 
     // 设置拦截过滤器：拦截所有键盘事件
@@ -176,6 +168,12 @@ fn keyboard_interceptor(exit_rx: Receiver<()>, shared: Arc<AppShared>) -> Result
     let mut held_mods: u16 = 0;
     // 已注入且尚未抬起的键（DOWN/UP 配对表）
     let mut injected: Vec<InjectedKey> = Vec::new();
+    // 采集会话状态：粘性修饰键集合（按过即计入）+ 会话边界检测。
+    // 自然输入习惯是"点按 Caps 后再按 C"（非严格按住），若只看按下瞬间的
+    // held_mods 会丢掉已松开的修饰键，因此采集期间 DOWN 即置位、UP 不清位，
+    // Esc 取消或上报后随会话结束整体作废
+    let mut capture_mods: u16 = 0;
+    let mut prev_capturing = false;
 
     loop {
         // 检查退出信号
@@ -208,15 +206,34 @@ fn keyboard_interceptor(exit_rx: Receiver<()>, shared: Arc<AppShared>) -> Result
                 };
                 let is_up = state.contains(KeyState::UP);
 
+                // 采集会话边界：false→true（点"采集"按钮）时重置粘性集合。
+                // 以当前物理按住的修饰键为起点（点按钮时已经按住的键显然是想计入的），
+                // 随后会话内 DOWN 过的修饰键也粘性计入；Esc 取消/上报后整体作废
+                let capturing = shared.capture_on.load(Ordering::Relaxed);
+                if capturing && !prev_capturing {
+                    capture_mods = held_mods;
+                    log::info!(
+                        "[采集] 会话开始: 继承 held_mods={held_mods:#06x} -> capture_mods={capture_mods:#06x}"
+                    );
+                }
+                prev_capturing = capturing;
+
                 // ---- 1) 修饰键：维护按住状态；采集模式下吞掉不下发 ----
                 if let Some(bit) = mapping::modifier_bit(code, ext) {
-                    if shared.capture_on.load(Ordering::Relaxed) {
-                        // 采集期间修饰键不下发（避免误触发 CapsLock 切换/系统快捷键），只记录状态
+                    if capturing {
+                        // 采集期间修饰键不下发（避免误触发 CapsLock 切换/系统快捷键）。
+                        // held_mods 仍如实维护（采集结束后的引擎状态必须准确），
+                        // 但粘性集合 capture_mods 只在 DOWN 置位、UP 不清——
+                        // "点按 Caps 后松开再按 C"是自然习惯，松开不应丢掉该修饰键
                         if is_up {
                             held_mods &= !bit;
                         } else {
                             held_mods |= bit;
+                            capture_mods |= bit;
                         }
+                        log::info!(
+                            "[采集] 修饰键 code={code:#04x} ext={ext} up={is_up} capture_mods={capture_mods:#06x}"
+                        );
                         continue;
                     }
                     if is_up {
@@ -234,13 +251,22 @@ fn keyboard_interceptor(exit_rx: Receiver<()>, shared: Arc<AppShared>) -> Result
                 }
 
                 // ---- 2) 采集模式：非修饰键即采集结果（Esc 取消），期间全部吞掉 ----
-                if shared.capture_on.load(Ordering::Relaxed) {
-                    if !is_up {
+                if capturing {
+                    if is_up {
+                        log::info!("[采集] 非修饰键UP(吞) code={code:#04x} ext={ext}");
+                    } else {
+                        log::info!("[采集] 主键 code={code:#04x} ext={ext}（Esc=取消）");
                         let msg = if code == ScanCode::Esc as u16 {
                             CaptureMsg::Cancelled
                         } else {
+                            log::info!(
+                                "采集到组合: mods={:#06x} code={:#04x} ext={}",
+                                capture_mods,
+                                code,
+                                ext
+                            );
                             CaptureMsg::Combo {
-                                mods: held_mods,
+                                mods: capture_mods,
                                 code,
                                 ext,
                             }
