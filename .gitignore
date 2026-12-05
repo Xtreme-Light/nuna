@@ -1,8 +1,13 @@
 /target
 .idea
 Cargo.lock
+
 # 本地产物
 release_dir/
+ci_pkg_test/
+smoke_v0.1.1/
 *.zip
 run.log
 rawdump.log
+assets/icon_on_*.png
+script/backup-*.reg

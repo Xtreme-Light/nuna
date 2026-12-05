@@ -4,8 +4,9 @@ name: Windows Build and Release
 # 1. 推送 v* 标签：构建并自动创建 GitHub Release（推荐的发版方式）
 # 2. 在 GitHub 页面上手动创建 Release：构建并把产物挂到该 Release
 # 3. 推送 master（非文档改动）：仅构建，产物放在 Actions Artifacts
+# 4. Actions 页面手动触发：打标签前先验证构建，避免 tag 推上去构建失败还要删 Release
 on:
-  workflow_dispatch: {}  # 支持在Actions页面手动触发构建
+  workflow_dispatch: {}  # 支持在Actions页面手动触发构建（任意分支）
   release:
     types: [created]
   push:
@@ -45,13 +46,14 @@ jobs:
         run: |
           # 创建临时打包目录
           New-Item -ItemType Directory -Path release_dir | Out-Null
-          
-          # 复制可执行文件（替换为你的项目名称）
+
+          # 复制可执行文件
+          # v0.1.2 起双模式：默认 WH_KEYBOARD_LL 单文件即可运行；
+          # 检测到 Interception 驱动时自动进入驱动模式（dll 为该模式的动态链接依赖）
           $exePath = "target/x86_64-pc-windows-msvc/release/nuna.exe"
           Copy-Item -Path $exePath -Destination "release_dir/"
 
-          # interception.dll 是 nuna.exe 的动态链接依赖，必须和 exe 放在同一目录，
-          # 否则 exe 启动直接报"缺少 interception.dll"
+          # interception.dll 必须和 exe 同目录：驱动模式动态链接依赖
           $dllPath = "Interception/library/x64/interception.dll"
           if (Test-Path $dllPath) {
               Copy-Item -Path $dllPath -Destination "release_dir/"
@@ -59,12 +61,23 @@ jobs:
               Write-Error "未找到 $dllPath，无法打包"
               exit 1
           }
-          
-          # 复制Interception目录（保持结构）
+
+          # Interception 驱动安装器目录：托盘「安装全场景驱动」需要（exe 已内嵌安装器，
+          # 附带目录供手动安装/卸载驱动的用户使用）
           if (Test-Path "Interception") {
               Copy-Item -Path "Interception" -Destination "release_dir/" -Recurse
           } else {
-              Write-Warning "Interception目录未找到"
+              Write-Warning "Interception目录未找到（驱动模式将无安装器可附）"
+          }
+
+          # 附带 Interception 过滤器清理工具（v0.1.0 老用户善后 / 卸载驱动模式用）
+          $scriptPath = "script/cleanup-interception.ps1"
+          if (Test-Path $scriptPath) {
+              New-Item -ItemType Directory -Path "release_dir/script" -Force | Out-Null
+              Copy-Item -Path "script/cleanup-interception.ps1", "script/cleanup-interception.bat" -Destination "release_dir/script/"
+          } else {
+              Write-Error "未找到 $scriptPath，无法打包"
+              exit 1
           }
 
       - name: 打包为zip并输出文件名
@@ -122,10 +135,50 @@ jobs:
           tag_name: ${{ github.ref_name }}
           name: nuna ${{ github.ref_name }}
           body: |
-            CapsLock 增强小工具（Windows，需要 Interception 驱动）。
+            CapsLock 增强小工具（Windows）。
 
-            使用说明见 README。zip 内含 nuna.exe、interception.dll（两者需放在同一目录）
-            及 Interception 驱动安装包（首次使用需以管理员运行 install-interception /install 并重启）。
+            ## 🎉 本版本（v0.1.1）：彻底移除 Interception 驱动依赖
+
+            **v0.1.1 起无需安装任何驱动、无需管理员权限，解压运行 nuna.exe 即可。**
+            输入拦截改用 Windows 低级键盘钩子（WH_KEYBOARD_LL，实现参考 kanata 的 LLHOOK 后端），
+            键位映射行为与 v0.1.0 完全一致。
+
+            ### 新增功能
+
+            - 托盘菜单「开机启动」开关：勾选即开机自启（写入当前用户注册表，免管理员，随时切换）
+            - 托盘菜单「清理驱动残留」：一键清理 v0.1.0 残留驱动过滤器（自动提权、自动备份注册表、结果弹窗确认）
+            - 托盘「关于」增加版本说明，版本号随 Cargo.toml 自动同步
+            - 全新简化托盘图标（Windows 系统风格：键帽 + ⇪ 箭头）
+
+            ### 修复的问题
+
+            v0.1.0 打包的 Interception 驱动安装器（install-interception /install）会默认把
+            keyboard 和 mouse 两个内核过滤驱动都写入系统，而其中的 mouse.sys 过滤驱动存在缺陷：
+            **USB 鼠标被拔插（设备重新枚举）后，它会吞掉鼠标输入事件**。症状：
+
+            - 设备管理器里鼠标一切正常；
+            - 鼠标与接收器配对正常；
+            - 但光标完全不动，触摸板正常，换 USB 口也无效；
+            - 日志里可见接收器频繁"意外删除"后重新枚举。
+
+            v0.1.1 不再安装任何过滤器，从根源上消除该问题。详见 README「v0.1.1 重要变更」一节。
+
+            ### ⚠️ 从 v0.1.0 升级的用户必做
+
+            如果装过 v0.1.0（跑过 install-interception /install），请把残留的过滤器从注册表裁掉，
+            否则鼠标失灵问题仍会复现：
+
+            - **推荐：托盘菜单 →「清理驱动残留」**——键盘/鼠标过滤器一并清理，
+              自动请求管理员权限（UAC），自动备份注册表，结果弹窗确认；
+            - 也可用 zip 内附带的脚本：双击 `script\cleanup-interception.bat`（默认只清鼠标侧，
+              彻底清理加 `-RemoveKeyboardToo` 参数）；
+            - 清理后重启电脑，或重新插拔一次鼠标接收器；
+            - 双击备份的 .reg 文件即可还原。
+
+            ### zip 内容
+
+            - nuna.exe —— 主程序（免驱动，双击即用，托盘退出）
+            - script\cleanup-interception.ps1 / .bat —— Interception 过滤器清理工具
           generate_release_notes: true
           files: ${{ needs.build-windows.outputs.zip-name }}
           draft: false

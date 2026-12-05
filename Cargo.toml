@@ -1,28 +1,35 @@
 [package]
 name = "nuna"
-version = "0.1.0"
+version = "0.1.2"
 edition = "2024"
 
 [dependencies]
-kanata-interception = "0.3.0"
 log = "0.4.8"
 anyhow = "1"
 simplelog = "0.12.0"
 windows = { version = "0.61.3", features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",         # 等待提权子进程退出（装驱动/清理）
+    "Win32_System_SystemInformation", # GetLocalTime（清理备份文件名时间戳）
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
-    "Win32_UI_Shell",        # ShellExecuteExW：提权运行驱动安装器
-    "Win32_System_Threading", # 等待安装器进程退出
+    "Win32_UI_Shell", # ShellExecuteExW：自提权（驱动安装器/清理子进程）
 ] }
 tray-icon = "0.21.2"
 native-windows-gui = "1.0"    # 配置窗口（原生 Win32 控件）
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 crossbeam-channel = "0.5.15"
+kanata-interception = "0.3.0" # 双模式后端之一：Interception 驱动（远程/提权窗口全场景）
+winreg = "0.52"  # 开机自启：HKCU Run 注册表键（用户级，免管理员）
 image = { version = "0.25", default-features = false, features = ["ico"] }
 tao = "0.34"
 single-instance = "0.3.3"  # 用于单实例检查
 
+# v0.1.2 起双模式：默认 WH_KEYBOARD_LL 钩子（免驱动免管理员，解压即用）；
+# 检测到 Interception 驱动时自动切换驱动模式（注入在驱动层，远程桌面/
+# 提权窗口等 LLHOOK 覆盖不到的场景也能映射）。
+# v0.1.1 发现的 mouse.sys 拔插失灵问题通过默认不装驱动 + 托盘一键清理残留解决。
 
 [profile.release]
 opt-level = "z"
@@ -33,3 +40,55 @@ codegen-units = 1
 [build-dependencies]
 # 内嵌Windows应用程序清单（声明comctl32 v6依赖，否则nwg子类化API加载失败）
 embed-manifest = "1.4"
+
+# BeautifulRust lints（github.com/morganlinton/BeautifulRust，配套根目录 clippy.toml）。
+# 机器可查的地道 Rust 规范；CI 严格模式：cargo clippy --all-targets --all-features -- -D warnings
+# 标注 [lib] 的条目适合库，本 crate 为纯二进制，已按项目说明省略。
+[lints.rust]
+unsafe_op_in_unsafe_fn = "warn"          # 每个 unsafe 操作独立 unsafe 块
+rust_2018_idioms = { level = "warn", priority = -1 } # 2018 版惯用法（如 Formatter<'_>）
+
+[lints.clippy]
+# 组先声明，低优先级让下面的单项生效
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+
+# panic：返回错误；刻意的 panic 必须写明理由
+unwrap_used = "warn"                     # 用 ?，或 expect("为何不可能失败")
+expect_used = "allow"                    # 带理由的 expect 是认可形式
+panic_in_result_fn = "warn"              # 返回 Result 的函数不应再 panic
+missing_assert_message = "warn"          # assert! 写明断言内容（测试内豁免）
+
+# 抑制必须自证并随失效移除
+allow_attributes = "warn"                # 用 #[expect] 代替 #[allow]
+allow_attributes_without_reason = "warn" # 每处抑制写明理由
+
+# unsafe 必须有正当理由
+undocumented_unsafe_blocks = "warn"      # 每个 unsafe 块带 // SAFETY: 注释
+multiple_unsafe_ops_per_block = "warn"   # 一个 unsafe 块一个操作
+
+# API 形态
+fn_params_excessive_bools = "warn"       # bool 参数改枚举或拆方法
+struct_excessive_bools = "warn"          # 多 bool 字段改枚举或 bitflags
+clone_on_ref_ptr = "warn"                # Rc::clone(&x) 让廉价克隆可见
+redundant_clone = "warn"                 # 原值不再使用的克隆
+rc_buffer = "warn"                       # Rc<String> 改 Rc<str>
+
+# 惯用法
+string_add = "warn"                      # 用 format!/push_str，不用 +
+wildcard_imports = "warn"                # 禁 glob 导入（测试内 super::* 豁免）
+
+# 调试残留
+dbg_macro = "warn"
+todo = "warn"
+
+# 静默丢信息的转换
+as_conversions = "warn"                  # 用 From/TryFrom
+cast_possible_truncation = "warn"
+cast_sign_loss = "warn"
+
+# 实践中多为噪音、或与规范相悖的 pedantic 项
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+module_inception = "allow"
+enum_glob_use = "allow"                  # 函数内匹配时可用 Enum::*

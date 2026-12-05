@@ -1,17 +1,38 @@
-use anyhow::Result;
 use crate::AppShared;
 use crossbeam_channel::Sender;
 use std::sync::Arc;
 use tao::event::Event;
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
-use tray_icon::menu::{AboutMetadata, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{AboutMetadata, CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{TrayIconBuilder, TrayIconEvent};
+
+/// 关于对话框里的版本说明。
+/// muda 在 Windows 上把 comments 渲染为版本行之后的独立多行文本块
+const VERSION_NOTES: &str = "CapsLock 增强小工具
+
+版本说明：
+v0.1.2
+· 双模式输入引擎：默认系统键盘钩子（免驱动、免管理员）；
+  检测到 Interception 驱动时自动切换驱动模式——远程桌面/UU远程、
+  管理员权限窗口等钩子覆盖不到的场景恢复映射能力
+· 托盘菜单新增「安装全场景驱动」：一键安装并引导重启进入驱动模式
+· v0.1.1 的问题修复：部分输入框（管理员权限程序）与远程场景映射失效
+
+v0.1.1
+· 改用系统键盘钩子（WH_KEYBOARD_LL）：免驱动、免管理员、解压即用
+· 修复 USB 鼠标热插拔后失灵的问题（v0.1.0 打包驱动的缺陷）
+· 托盘新增「开机启动」开关与「清理驱动残留」
+
+v0.1.0
+· 首个版本：CapsLock 组合键映射（Interception 驱动方案）";
+
 #[derive(Debug)]
 enum UserEvent {
     TrayIconEvent(TrayIconEvent),
     MenuEvent(MenuEvent),
 }
-/// 初始化系统托盘
+
+/// 初始化系统托盘（阻塞运行事件循环，用户点退出后返回）
 pub fn init_tray(exit_tx: Sender<()>, shared: Arc<AppShared>) -> Result<()> {
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
 
@@ -32,10 +53,24 @@ pub fn init_tray(exit_tx: Sender<()>, shared: Arc<AppShared>) -> Result<()> {
 
     // 创建菜单
     let tray_menu = Menu::new();
-    let config_i = MenuItem::new("按键配置", true, None);
-    let quit_i = MenuItem::new("退出", true, None);
+    let config_i = MenuItem::with_id("config", "按键配置", true, None);
+    // 勾选态与注册表实际状态同步；切换后若写注册表失败会回滚勾选
+    let autostart_i = CheckMenuItem::with_id(
+        "autostart",
+        "开机启动",
+        true,
+        crate::autostart::is_enabled(),
+        None,
+    );
+    let install_driver_i = MenuItem::with_id("install_driver", "安装全场景驱动…", true, None);
+    let cleanup_i = MenuItem::with_id("cleanup", "清理驱动残留", true, None);
+    let quit_i = MenuItem::with_id("quit", "退出", true, None);
     tray_menu.append_items(&[
         &config_i,
+        &PredefinedMenuItem::separator(),
+        &autostart_i,
+        &install_driver_i,
+        &cleanup_i,
         &PredefinedMenuItem::separator(),
         &quit_i,
         &PredefinedMenuItem::separator(),
@@ -43,9 +78,10 @@ pub fn init_tray(exit_tx: Sender<()>, shared: Arc<AppShared>) -> Result<()> {
             Some("关于nuna"),
             Some(AboutMetadata {
                 name: Some("nuna小程序".to_string()),
-                comments: Some("nuna小程序，增强CapsLock".to_string()),
+                // 与 Cargo.toml 的 version 自动同步，发版只改一处
+                version: Some(env!("CARGO_PKG_VERSION").to_string()),
+                comments: Some(VERSION_NOTES.to_string()),
                 authors: Some(vec!["Nuna".to_string()]),
-                short_version: Some("1.0".to_string()),
                 ..Default::default()
             }),
         ),
@@ -68,7 +104,7 @@ pub fn init_tray(exit_tx: Sender<()>, shared: Arc<AppShared>) -> Result<()> {
                         .with_tooltip("nuna - CapsLock增强小工具")
                         .with_icon(icon)
                         .build()
-                        .unwrap(),
+                        .expect("托盘图标创建失败（图标已内嵌且事件循环已启动）"),
                 );
             }
 
@@ -80,11 +116,31 @@ pub fn init_tray(exit_tx: Sender<()>, shared: Arc<AppShared>) -> Result<()> {
                 log::debug!("{event:?}");
                 if event.id == quit_i.id() {
                     tray_icon.take();
-                    exit_tx.send(()).unwrap();
                     *control_flow = ControlFlow::Exit;
                 } else if event.id == config_i.id() {
                     // 打开按键映射配置窗口（独立线程，重复点击不会重复开窗）
                     crate::config_ui::open(shared.clone());
+                } else if event.id == autostart_i.id() {
+                    // 菜单已先行翻转勾选态，这里按新状态写注册表；失败则回滚勾选
+                    let checked = autostart_i.is_checked();
+                    let result = if checked {
+                        crate::autostart::enable()
+                    } else {
+                        crate::autostart::disable()
+                    };
+                    match result {
+                        Ok(()) => log::info!("开机启动已{}", if checked { "启用" } else { "禁用" }),
+                        Err(e) => {
+                            log::error!("切换开机启动失败: {e}");
+                            autostart_i.set_checked(!checked);
+                        }
+                    }
+                } else if event.id == install_driver_i.id() {
+                    // 流程含确认弹窗 + UAC + 等安装器 + 结果弹窗，放独立线程避免卡住托盘
+                    std::thread::spawn(crate::driver_setup::install_flow);
+                } else if event.id == cleanup_i.id() {
+                    // 流程含确认弹窗 + UAC + 等子进程 + 结果弹窗，放独立线程避免卡住托盘
+                    std::thread::spawn(crate::cleanup::cleanup_flow);
                 }
             }
 
@@ -94,11 +150,14 @@ pub fn init_tray(exit_tx: Sender<()>, shared: Arc<AppShared>) -> Result<()> {
 }
 
 /// 加载自定义托盘图标
-/// 图标内嵌进二进制，避免依赖编译期绝对路径（CI 上编译的 CARGO_MANIFEST_DIR
+/// 图标内嵌进二进制，避免依赖编译期绝对路径（CI 上编译的 `CARGO_MANIFEST_DIR`
 /// 在用户机器上不存在，曾导致托盘初始化 panic 后整个程序 0xC0000409 闪退）
+///
+/// nuna.ico 由 examples/gen_icon.rs 生成（Windows 托盘风格的简化键帽+⇪ 箭头），
+/// 改设计后重跑该 example 即可，无需外部绘图工具。
 fn load_icon() -> tray_icon::Icon {
     let (icon_rgba, icon_width, icon_height) = {
-        let image = image::load_from_memory(include_bytes!("../../assets/panda.ico"))
+        let image = image::load_from_memory(include_bytes!("../../assets/nuna.ico"))
             .expect("Failed to decode embedded icon")
             .into_rgba8();
         let (width, height) = image.dimensions();
