@@ -12,6 +12,11 @@ use tray_icon::{TrayIconBuilder, TrayIconEvent};
 const VERSION_NOTES: &str = "CapsLock 增强小工具
 
 版本说明：
+v0.1.3
+· 修复：多版本共存时「开机启动」误报已启用——勾选态现在校验
+  Run 键指向当前运行的 exe，旧版本残留条目如实显示未启用；
+  重新勾选一次即可把开机自启指向本版本
+
 v0.1.2
 · 双模式输入引擎：默认系统键盘钩子（免驱动、免管理员）；
   检测到 Interception 驱动时自动切换驱动模式——远程桌面/UU远程、
