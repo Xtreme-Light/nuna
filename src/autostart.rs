@@ -7,13 +7,30 @@ use winreg::RegKey;
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const VALUE_NAME: &str = "nuna";
 
-/// 是否已启用开机自启（Run 键里存在 nuna 项即视为启用）
+/// 是否已启用开机自启：Run 键里的 nuna 项必须指向**当前运行的 exe**
+/// 才算启用。存在指向其它路径（旧版本目录）的条目时如实返回未启用——
+/// 否则新版误报"已启用"，重启拉起的仍是旧版（多版本共存时的实测问题）
 pub fn is_enabled() -> bool {
-    RegKey::predef(HKEY_CURRENT_USER)
+    let value = RegKey::predef(HKEY_CURRENT_USER)
         .open_subkey_with_flags(RUN_KEY, KEY_READ)
-        .ok()
-        .and_then(|key| key.get_value::<String, _>(VALUE_NAME).ok())
-        .is_some()
+        .and_then(|key| key.get_value::<String, _>(VALUE_NAME));
+    match value {
+        Ok(command) => command_points_to_current_exe(&command),
+        Err(_) => false,
+    }
+}
+
+/// 比较 Run 键命令行是否指向当前 exe。
+/// 去掉首尾引号后按 Windows 路径语义比较（大小写不敏感、斜杠归一）
+fn command_points_to_current_exe(command: &str) -> bool {
+    let stored = command.trim().trim_matches('"');
+    match std::env::current_exe() {
+        Ok(exe) => {
+            let normalize = |p: &str| p.replace('/', "\\").to_lowercase();
+            normalize(stored) == normalize(&exe.to_string_lossy())
+        }
+        Err(_) => false,
+    }
 }
 
 /// 启用：把当前 exe 的绝对路径写进 Run 键（带引号，兼容含空格的路径）
@@ -53,7 +70,7 @@ mod tests {
         assert!(!is_enabled(), "禁用后应检测为未启用");
 
         enable().expect("启用失败");
-        assert!(is_enabled(), "启用后应检测为已启用");
+        assert!(is_enabled(), "启用后应检测为已启用（指向当前 exe）");
         // 写入的命令行必须是带引号的当前 exe 绝对路径
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
         let key = hkcu.open_subkey_with_flags(RUN_KEY, KEY_READ).unwrap();
@@ -65,6 +82,31 @@ mod tests {
             enable().expect("恢复启用状态失败");
         } else {
             disable().expect("恢复禁用状态失败");
+        }
+    }
+
+    /// 指向其它路径（旧版本目录）的 Run 条目必须判定为未启用——
+    /// 多版本共存时新版托盘不得误报"已启用"（实测问题）
+    #[test]
+    fn foreign_path_entry_is_not_enabled() {
+        let original: Option<String> = RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey_with_flags(RUN_KEY, KEY_READ)
+            .and_then(|key| key.get_value(VALUE_NAME))
+            .ok();
+
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let (key, _) = hkcu.create_subkey(RUN_KEY).unwrap();
+        key.set_value(VALUE_NAME, &r#""C:\some\old\nuna.exe""#).unwrap();
+        assert!(!is_enabled(), "指向旧版本路径的条目不得判定为已启用");
+
+        // 恢复：有原值写回原值，否则删除（回到未启用）
+        match original {
+            Some(v) => {
+                key.set_value(VALUE_NAME, &v).unwrap();
+            }
+            None => {
+                let _ = key.delete_value(VALUE_NAME);
+            }
         }
     }
 }
