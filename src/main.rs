@@ -45,6 +45,8 @@ use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
 pub struct AppShared {
     /// 当前生效的映射表（配置窗口保存后更新，后端线程每个按键事件读取）
     pub mappings: Mutex<Vec<KeyMapping>>,
+    /// `CapsLock` 单击行为（内置映射项，按键配置窗口下拉框可改）
+    pub tap_action: Mutex<mapping::TapAction>,
     /// 采集模式：开启后后端只记录按下的组合并上报，不下发任何按键
     pub capture_on: AtomicBool,
     /// 采集结果通道（后端线程 -> 配置窗口）
@@ -106,16 +108,21 @@ fn main() -> Result<()> {
     log::info!("程序启动中...");
 
     // 加载键位映射配置（无文件时使用默认）
-    let (mappings, warn) = mapping::load_config();
+    let (mappings, tap_action, warn) = mapping::load_config();
     if let Some(w) = warn {
         log::warn!("{w}");
         fatal_dialog("nuna 配置文件异常", &w);
     }
-    log::info!("已加载 {} 条按键映射", mappings.len());
+    log::info!(
+        "已加载 {} 条按键映射，Caps 单击行为: {}",
+        mappings.len(),
+        tap_action.display()
+    );
 
     let (capture_tx, capture_rx) = unbounded();
     let shared = Arc::new(AppShared {
         mappings: Mutex::new(mappings),
+        tap_action: Mutex::new(tap_action),
         capture_on: AtomicBool::new(false),
         capture_tx,
         capture_rx,

@@ -238,10 +238,45 @@ fn run_ui(shared: Arc<AppShared>, mode: OpenMode) -> Result<(), nwg::NwgError> {
         .flags(nwg::LabelFlags::VISIBLE)
         .build(&mut hint)?;
 
+    // Caps 单击行为（内置映射的可配置项）：下拉框改完立即生效并保存
+    let mut tap_lbl = nwg::Label::default();
+    nwg::Label::builder()
+        .text("Caps 单击:")
+        .size((72, 22))
+        .position((12, 108))
+        .parent(&window)
+        .flags(nwg::LabelFlags::VISIBLE)
+        .build(&mut tap_lbl)?;
+
+    let mut tap_combo = nwg::ComboBox::<mapping::TapAction>::default();
+    let current_tap_idx = {
+        let current = *shared
+            .tap_action
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match current {
+            mapping::TapAction::Esc => 0,
+            mapping::TapAction::Backspace => 1,
+            mapping::TapAction::None => 2,
+        }
+    };
+    nwg::ComboBox::builder()
+        .size((200, 26))
+        .position((88, 104))
+        .parent(&window)
+        .flags(nwg::ComboBoxFlags::VISIBLE)
+        .collection(vec![
+            mapping::TapAction::Esc,
+            mapping::TapAction::Backspace,
+            mapping::TapAction::None,
+        ])
+        .selected_index(Some(current_tap_idx))
+        .build(&mut tap_combo)?;
+
     let mut list = nwg::ListView::default();
     nwg::ListView::builder()
-        .size((620, 290))
-        .position((12, 110))
+        .size((620, 262))
+        .position((12, 134))
         .parent(&window)
         .flags(nwg::ListViewFlags::VISIBLE | nwg::ListViewFlags::SINGLE_SELECTION)
         // 默认是 Simple（无列模式）：insert_column 静默无效、第二列文本不显示，
@@ -329,7 +364,7 @@ fn run_ui(shared: Arc<AppShared>, mode: OpenMode) -> Result<(), nwg::NwgError> {
 
     // 初始状态 = 拦截线程当前正在使用的映射
     let init_rows = shared.mappings.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
-    refresh_list(&list, &init_rows);
+    refresh_list(&list, &init_rows, current_tap(&shared));
 
     let state = RefCell::new(UiState {
         rows: init_rows,
@@ -391,12 +426,12 @@ fn run_ui(shared: Arc<AppShared>, mode: OpenMode) -> Result<(), nwg::NwgError> {
                             Some(pos) => {
                                 st.rows.remove(pos);
                                 st.rows.push(new_row);
-                                refresh_list(&list, &st.rows);
+                                refresh_list(&list, &st.rows, current_tap(&shared));
                                 status.set_text(&apply_status(&shared, &st.rows, "已覆盖原有映射"));
                             }
                             None => {
                                 st.rows.push(new_row);
-                                refresh_list(&list, &st.rows);
+                                refresh_list(&list, &st.rows, current_tap(&shared));
                                 status.set_text(&apply_status(&shared, &st.rows, "已添加"));
                             }
                         }
@@ -411,9 +446,11 @@ fn run_ui(shared: Arc<AppShared>, mode: OpenMode) -> Result<(), nwg::NwgError> {
                 } else if handle == del_btn {
                     let mut st = state.borrow_mut();
                     if let Some(idx) = list.selected_item() {
-                        if idx < st.rows.len() {
-                            st.rows.remove(idx);
-                            refresh_list(&list, &st.rows);
+                        if idx == 0 {
+                            status.set_text("内置行为不可删除，请用上方下拉框修改");
+                        } else if idx <= st.rows.len() {
+                            st.rows.remove(idx - 1);
+                            refresh_list(&list, &st.rows, current_tap(&shared));
                             status.set_text(&apply_status(&shared, &st.rows, "已删除"));
                         }
                     } else {
@@ -422,11 +459,27 @@ fn run_ui(shared: Arc<AppShared>, mode: OpenMode) -> Result<(), nwg::NwgError> {
                 } else if handle == reset_btn {
                     let mut st = state.borrow_mut();
                     st.rows = mapping::default_mappings();
-                    refresh_list(&list, &st.rows);
+                    refresh_list(&list, &st.rows, current_tap(&shared));
                     status.set_text(&apply_status(&shared, &st.rows, "已恢复默认键位"));
                 } else if handle == save_btn {
                     let st = state.borrow();
                     status.set_text(&apply_status(&shared, &st.rows, "已保存并应用"));
+                }
+            }
+            Event::OnComboxBoxSelection => {
+                if handle == tap_combo {
+                    let tap = match tap_combo.selection() {
+                        Some(1) => mapping::TapAction::Backspace,
+                        Some(2) => mapping::TapAction::None,
+                        _ => mapping::TapAction::Esc,
+                    };
+                    *shared
+                        .tap_action
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = tap;
+                    let st = state.borrow();
+                    refresh_list(&list, &st.rows, tap);
+                    status.set_text(&apply_status(&shared, &st.rows, "已更新 Caps 单击行为"));
                 }
             }
             Event::OnTimerTick => {
@@ -609,13 +662,25 @@ fn set_window_icons(window: &nwg::Window) {
 /// 时才替换，用户添加后实测不生效（反馈 #2）
 fn apply_now(shared: &AppShared, rows: &[KeyMapping]) -> Result<usize, String> {
     let n = rows.len();
-    mapping::save_config(rows).map_err(|e| e.to_string())?;
+    let tap = *shared
+        .tap_action
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    mapping::save_config(rows, tap).map_err(|e| e.to_string())?;
     (*shared
         .mappings
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner))
         .clone_from(&rows.to_vec());
     Ok(n)
+}
+
+/// 当前 Caps 单击行为（共享态快照）
+fn current_tap(shared: &AppShared) -> mapping::TapAction {
+    *shared
+        .tap_action
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// `apply_now` 的状态栏文案（成功带条数，失败带原因）
@@ -649,8 +714,17 @@ fn ask_overwrite(src_display: &str, existing_dst: &str) -> bool {
 }
 
 /// 重建列表内容（两列：原始键位 / 映射为）
-fn refresh_list(list: &nwg::ListView, rows: &[KeyMapping]) {
+fn refresh_list(list: &nwg::ListView, rows: &[KeyMapping], tap: mapping::TapAction) {
     list.clear();
+    // 首行为内置行为展示（Caps 单击），只读不可删——列表行 0 = 内置行，
+    // 用户映射从行 1 开始（删除/选中处理时做对应偏移）
+    list.insert_item("Caps 单击（内置）");
+    list.insert_item(nwg::InsertListViewItem {
+        index: Some(0),
+        column_index: 1,
+        text: Some(tap.display().to_string()),
+        ..Default::default()
+    });
     for m in rows {
         // 行号 = 追加前长度（insert_item(&str) 追加到列表末尾、落在第 0 列）
         let row = i32::try_from(list.len()).expect("映射条数必在 i32 范围内");

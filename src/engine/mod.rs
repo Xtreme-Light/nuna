@@ -115,13 +115,28 @@ impl Engine {
             if bit == M_CAPS {
                 // CapsLock 从不下发：永不切换系统大小写锁定（v0.1.0/v0.1.1 行为）。
                 // 单击语义：按下期间没有任何其它按键事件就松开 = 点击，
-                // 注入一次 Esc（按下+抬起成对）；用于组合则点击判定作废
+                // 按配置注入目标键（默认 Esc，v0.1.2 起可在按键配置中修改）；
+                // 用于组合则点击判定作废
                 if up {
                     self.held_mods &= !bit;
                     self.flush_entries_with_mod(bit, out);
                     if self.caps_tap_armed {
-                        out.push(ev_down(ESC, false));
-                        out.push(ev_up(ESC, false));
+                        let tap = *shared
+                            .tap_action
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        match tap {
+                            mapping::TapAction::Esc => {
+                                out.push(ev_down(ESC, false));
+                                out.push(ev_up(ESC, false));
+                            }
+                            mapping::TapAction::Backspace => {
+                                const BACKSPACE: u16 = 0x0E;
+                                out.push(ev_down(BACKSPACE, false));
+                                out.push(ev_up(BACKSPACE, false));
+                            }
+                            mapping::TapAction::None => {}
+                        }
                     }
                     self.caps_tap_armed = false;
                 } else {
@@ -286,6 +301,7 @@ mod tests {
         let (capture_tx, capture_rx) = unbounded();
         AppShared {
             mappings: Mutex::new(mappings),
+            tap_action: Mutex::new(mapping::TapAction::default()),
             capture_on: AtomicBool::new(false),
             capture_tx,
             capture_rx,
@@ -454,6 +470,40 @@ mod tests {
         assert!(!eng.handle(down(0x01), &shared, &mut out), "Esc down 放行");
         assert!(!eng.handle(up(0x01), &shared, &mut out), "Esc up 放行");
         assert_eq!(out.len(), 0, "Esc 独立放行不应产生注入");
+    }
+
+    /// Caps 单击行为可配置：Esc（默认兼容）/ 退格 / 关闭——三类都必须
+    /// 与硬编码版语义一致（按下+抬起成对、仅在"未碰其它键"时触发）
+    #[test]
+    fn caps_single_tap_configurable_action() {
+        let shared = shared_with(vec![]);
+        let mut eng = Engine::new();
+        let mut out = Vec::new();
+
+        // 退格
+        *shared
+            .tap_action
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = mapping::TapAction::Backspace;
+        assert!(eng.handle(down(0x3A), &shared, &mut out), "Caps 按下吞掉");
+        assert!(eng.handle(up(0x3A), &shared, &mut out), "Caps 松开吞掉");
+        assert_eq!(
+            out,
+            vec![
+                KeyEvent { code: 0x0E, ext: false, up: false },
+                KeyEvent { code: 0x0E, ext: false, up: true },
+            ]
+        );
+        out.clear();
+
+        // 关闭：Caps 仍被吞掉但不注入任何键
+        *shared
+            .tap_action
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = mapping::TapAction::None;
+        assert!(eng.handle(down(0x3A), &shared, &mut out));
+        assert!(eng.handle(up(0x3A), &shared, &mut out));
+        assert_eq!(out.len(), 0, "关闭单击行为后不得有任何注入");
     }
 
     /// 失明残留治理：Caps 的 `UP` 因事件流中断丢失后，`reset_mods` 必须让

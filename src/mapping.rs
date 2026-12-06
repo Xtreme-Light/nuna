@@ -89,17 +89,49 @@ pub fn config_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("config.json"))
 }
 
-/// 读取配置；文件不存在 => 默认映射；解析失败 => 返回警告 + 默认映射
-pub fn load_config() -> (Vec<KeyMapping>, Option<String>) {
+/// `CapsLock` 单击（按下期间未碰其它键就松开）的内置行为，可配置：
+/// 默认注入 Esc（v0.1.2 前的硬编码行为），也可改为退格或关闭
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TapAction {
+    /// 注入 Esc（默认）
+    #[default]
+    Esc,
+    /// 注入退格
+    Backspace,
+    /// 不注入任何键，CapsLock 仅作组合修饰键
+    None,
+}
+
+impl TapAction {
+    /// 配置窗口展示名
+    pub fn display(self) -> &'static str {
+        match self {
+            Self::Esc => "Esc",
+            Self::Backspace => "退格 Backspace",
+            Self::None => "无（仅组合修饰键）",
+        }
+    }
+}
+
+impl std::fmt::Display for TapAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.display())
+    }
+}
+
+/// 读取配置；文件不存在 => 默认映射；解析失败 => 返回警告 + 默认映射。
+/// `tap_action` 缺省时回落默认（Esc），兼容旧版 config.json
+pub fn load_config() -> (Vec<KeyMapping>, TapAction, Option<String>) {
     let path = config_path();
     if !path.exists() {
-        return (default_mappings(), None);
+        return (default_mappings(), TapAction::default(), None);
     }
     match std::fs::read_to_string(&path) {
         Ok(text) => match serde_json::from_str::<ConfigFile>(&text) {
-            Ok(cfg) => (cfg.mappings, None),
+            Ok(cfg) => (cfg.mappings, cfg.tap_action, None),
             Err(e) => (
                 default_mappings(),
+                TapAction::default(),
                 Some(format!(
                     "config.json 解析失败：{e}\n已回退到默认键位配置。"
                 )),
@@ -107,15 +139,17 @@ pub fn load_config() -> (Vec<KeyMapping>, Option<String>) {
         },
         Err(e) => (
             default_mappings(),
+            TapAction::default(),
             Some(format!("config.json 读取失败：{e}\n已回退到默认键位配置。")),
         ),
     }
 }
 
-pub fn save_config(mappings: &[KeyMapping]) -> std::io::Result<()> {
+pub fn save_config(mappings: &[KeyMapping], tap_action: TapAction) -> std::io::Result<()> {
     let cfg = ConfigFile {
         version: 1,
         mappings: mappings.to_vec(),
+        tap_action,
     };
     let text = serde_json::to_string_pretty(&cfg)
         .map_err(std::io::Error::other)?;
@@ -126,6 +160,8 @@ pub fn save_config(mappings: &[KeyMapping]) -> std::io::Result<()> {
 struct ConfigFile {
     version: u32,
     mappings: Vec<KeyMapping>,
+    #[serde(default)]
+    tap_action: TapAction,
 }
 
 // ---------------------------------------------------------------- 构造注入序列
@@ -358,10 +394,24 @@ mod tests {
     #[test]
     fn config_roundtrip() {
         let ms = default_mappings();
-        let cfg = ConfigFile { version: 1, mappings: ms.clone() };
+        let cfg = ConfigFile {
+            version: 1,
+            mappings: ms.clone(),
+            tap_action: TapAction::Backspace,
+        };
         let text = serde_json::to_string(&cfg).unwrap();
         let back: ConfigFile = serde_json::from_str(&text).unwrap();
         assert_eq!(back.mappings, ms);
+        assert_eq!(back.tap_action, TapAction::Backspace);
+    }
+
+    /// 旧版 `config.json`（无 `tap_action` 字段）必须回落默认 Esc，不报错
+    #[test]
+    fn config_without_tap_action_falls_back_to_esc() {
+        let text = r#"{"version":1,"mappings":[]}"#;
+        let back: ConfigFile = serde_json::from_str(text).unwrap();
+        assert_eq!(back.tap_action, TapAction::Esc);
+        assert_eq!(back.mappings, Vec::new());
     }
 
     #[test]
