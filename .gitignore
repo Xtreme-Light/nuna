@@ -11,3 +11,4 @@ run.log
 rawdump.log
 assets/icon_on_*.png
 script/backup-*.reg
+smoke_v0.1.2/
