@@ -20,12 +20,14 @@ fn main() {
     while std::time::Instant::now() < deadline {
         let dev = ctx.wait_with_timeout(std::time::Duration::from_millis(50));
         if dev > 0 {
-            let n = ctx.receive(dev, &mut strokes) as usize;
+            let n = usize::try_from(ctx.receive(dev, &mut strokes)).expect("receive 返回非负数量");
             for s in &strokes[..n] {
                 if let ic::Stroke::Keyboard { code, state, information } = s {
+                    // SAFETY 无关：诊断工具，ScanCode 枚举判别值即扫描码
+                    #[expect(clippy::as_conversions, reason = "ScanCode 枚举判别值即扫描码，诊断工具既定表达")]
+                    let code_u16 = *code as u16;
                     println!(
-                        "code={:#06x} state={:#06x} up={} e0={} info={}",
-                        *code as u16,
+                        "code={code_u16:#06x} state={:#06x} up={} e0={} info={}",
                         state.bits(),
                         state.contains(ic::KeyState::UP),
                         state.contains(ic::KeyState::E0),

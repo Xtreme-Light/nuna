@@ -27,6 +27,7 @@ fn wide(s: &str) -> Vec<u16> {
 
 fn msg_box(text: &str, title: &str, flags: MESSAGEBOX_STYLE) -> i32 {
     let (text, title) = (wide(text), wide(title));
+    // SAFETY: UTF-16 缓冲区以 NUL 结尾（wide() 保证），且在调用期间保持存活
     unsafe {
         MessageBoxW(
             None,
@@ -34,35 +35,41 @@ fn msg_box(text: &str, title: &str, flags: MESSAGEBOX_STYLE) -> i32 {
             PCWSTR::from_raw(title.as_ptr()),
             flags,
         )
-        .0 as i32
+        .0
     }
 }
 
-/// 拦截线程发现驱动不可用时的统一入口：引导安装后退出进程（无论成败都不继续运行）。
-pub fn offer_install_and_exit() -> ! {
+/// 托盘菜单「安装全场景驱动」入口（独立线程运行，不退出进程）。
+/// v0.1.2 起驱动是可选增强：安装并重启后自动进入驱动模式，
+/// 远程桌面/UU远程、管理员权限窗口等钩子覆盖不到的场景恢复映射能力。
+/// 当前钩子模式可正常使用，安装与否不影响本次会话。
+pub fn install_flow() {
     let install = msg_box(
-        "未检测到 Interception 驱动（若此前刚安装过，直接重启电脑即可生效）。\n\n\
-         是否现在安装？需要管理员权限（UAC），安装完成后需重启电脑。",
-        "nuna 需要安装键盘驱动",
+        "安装 Interception 键盘驱动，升级到「驱动模式（全场景）」？\n\n\
+         · 当前钩子模式：免驱动即用，但远程桌面/UU远程、管理员权限\n\
+           窗口内的按键映射不生效\n\
+         · 驱动模式：拦截与注入在驱动层，上述场景同样生效\n\n\
+         需要管理员权限（UAC），安装后需重启电脑。",
+        "nuna 安装全场景驱动",
         MB_YESNO | MB_ICONQUESTION,
-    ) == IDYES.0 as i32;
+    ) == IDYES.0;
 
     if !install {
-        manual_hint_and_exit();
+        return;
     }
 
     match run_installer_elevated() {
         InstallerOutcome::Success => {
             let _ = msg_box(
-                "驱动安装成功！请重启电脑，重启后 nuna 即可正常使用。",
+                "驱动安装成功！重启电脑后 nuna 将自动切换到驱动模式（全场景）。\n\
+                 如需回到免驱动的钩子模式：托盘菜单「清理驱动残留」即可。",
                 "nuna",
                 MB_OK | MB_ICONINFORMATION,
             );
-            std::process::exit(0);
         }
         InstallerOutcome::Cancelled => {
-            // 用户在 UAC 弹窗点了"否"，回到引导起点而不是直接放弃
-            offer_install_and_exit();
+            // 用户在 UAC 弹窗点了"否"，安静放弃
+            log::info!("[驱动安装] 用户取消了提权");
         }
         InstallerOutcome::Failed(reason) => {
             let _ = msg_box(
@@ -74,26 +81,13 @@ pub fn offer_install_and_exit() -> ! {
                 "nuna",
                 MB_OK | MB_ICONERROR,
             );
-            std::process::exit(1);
         }
     }
 }
 
-fn manual_hint_and_exit() -> ! {
-    let _ = msg_box(
-        "未安装驱动，nuna 无法工作。\n\n\
-         手动安装：管理员命令行运行\n\
-         Interception\\command line installer\\install-interception.exe /install\n\
-         然后重启电脑。也可重新运行 nuna 按引导安装。",
-        "nuna",
-        MB_OK | MB_ICONERROR,
-    );
-    std::process::exit(1);
-}
-
 enum InstallerOutcome {
     Success,
-    /// 用户在 UAC 确认框点了"否"（ERROR_CANCELLED）
+    /// 用户在 UAC `确认框点了"否"（ERROR_CANCELLED`）
     Cancelled,
     Failed(String),
 }
@@ -103,7 +97,7 @@ fn run_installer_elevated() -> InstallerOutcome {
     // 写临时目录不需要提权；真正需要管理员的复制驱动文件由安装器进程自己完成
     let dir = std::env::temp_dir().join("nuna-driver-setup");
     let exe = dir.join("install-interception.exe");
-    if let Err(e) = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&exe, INSTALLER)) {
+    if let Err(e) = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&exe, INSTALLER)) {
         return InstallerOutcome::Failed(format!("释放安装器失败: {e}"));
     }
 
@@ -111,7 +105,8 @@ fn run_installer_elevated() -> InstallerOutcome {
     let file = wide(exe.to_string_lossy().as_ref());
     let params = wide("/install");
     let mut info = SHELLEXECUTEINFOW {
-        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        cbSize: u32::try_from(std::mem::size_of::<SHELLEXECUTEINFOW>())
+            .expect("SHELLEXECUTEINFOW 大小必在 u32 范围内"),
         fMask: SEE_MASK_NOCLOSEPROCESS,
         lpVerb: PCWSTR::from_raw(verb.as_ptr()),
         lpFile: PCWSTR::from_raw(file.as_ptr()),
@@ -120,8 +115,9 @@ fn run_installer_elevated() -> InstallerOutcome {
         ..Default::default()
     };
 
+    // SAFETY: info 为本线程栈上的合法结构体，三个字符串缓冲区在调用期间保持存活；
     // 拒绝 UAC 时返回 ERROR_CANCELLED(1223)
-    if let Err(e) = unsafe { ShellExecuteExW(&mut info) } {
+    if let Err(e) = unsafe { ShellExecuteExW(&raw mut info) } {
         return if e.code().0 == 1223 {
             InstallerOutcome::Cancelled
         } else {
@@ -135,9 +131,13 @@ fn run_installer_elevated() -> InstallerOutcome {
         return InstallerOutcome::Success;
     }
 
-    let wait = unsafe { WaitForSingleObject(process, 0xFFFFFFFFu32) }; // INFINITE
+    // SAFETY: hProcess 由 ShellExecuteExW 返回且未被关闭（SEE_MASK_NOCLOSEPROCESS）；
+    // 安装器只复制驱动文件后即退出，等待不会长期阻塞。u32::MAX 即 INFINITE
+    let wait = unsafe { WaitForSingleObject(process, u32::MAX) };
     let mut exit_code: u32 = 1;
-    let _ = unsafe { GetExitCodeProcess(process, &mut exit_code) };
+    // SAFETY: process 句柄有效且尚未关闭
+    let _ = unsafe { GetExitCodeProcess(process, &raw mut exit_code) };
+    // SAFETY: 最后一次使用该句柄，关闭后不再访问
     let _ = unsafe { CloseHandle(process) };
 
     if wait != WAIT_OBJECT_0 || exit_code != 0 {

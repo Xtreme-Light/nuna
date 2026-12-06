@@ -1,4 +1,5 @@
 use crate::AppShared;
+use anyhow::Result;
 use crossbeam_channel::Sender;
 use std::sync::Arc;
 use tao::event::Event;
@@ -116,10 +117,12 @@ pub fn init_tray(exit_tx: Sender<()>, shared: Arc<AppShared>) -> Result<()> {
                 log::debug!("{event:?}");
                 if event.id == quit_i.id() {
                     tray_icon.take();
+                    // 通知驱动后端线程收尾（钩子模式由 main 退出时直接通知）
+                    let _ = exit_tx.send(());
                     *control_flow = ControlFlow::Exit;
                 } else if event.id == config_i.id() {
                     // 打开按键映射配置窗口（独立线程，重复点击不会重复开窗）
-                    crate::config_ui::open(shared.clone());
+                    crate::config_ui::open(std::sync::Arc::clone(&shared));
                 } else if event.id == autostart_i.id() {
                     // 菜单已先行翻转勾选态，这里按新状态写注册表；失败则回滚勾选
                     let checked = autostart_i.is_checked();
@@ -153,7 +156,7 @@ pub fn init_tray(exit_tx: Sender<()>, shared: Arc<AppShared>) -> Result<()> {
 /// 图标内嵌进二进制，避免依赖编译期绝对路径（CI 上编译的 `CARGO_MANIFEST_DIR`
 /// 在用户机器上不存在，曾导致托盘初始化 panic 后整个程序 0xC0000409 闪退）
 ///
-/// nuna.ico 由 examples/gen_icon.rs 生成（Windows 托盘风格的简化键帽+⇪ 箭头），
+/// nuna.ico 由 `examples/gen_icon.rs` 生成（Windows 托盘风格的简化键帽+⇪ 箭头），
 /// 改设计后重跑该 example 即可，无需外部绘图工具。
 fn load_icon() -> tray_icon::Icon {
     let (icon_rgba, icon_width, icon_height) = {
