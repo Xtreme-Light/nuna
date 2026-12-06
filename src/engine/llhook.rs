@@ -60,6 +60,10 @@ static EVENTS_INJECTED: AtomicUsize = AtomicUsize::new(0);
 static ARMED: AtomicBool = AtomicBool::new(false);
 /// 看门狗自愈次数（钩子被摘除/挤吞后重装）
 static HOOK_REINSTALLED: AtomicUsize = AtomicUsize::new(0);
+/// 看门狗是否声明过失明（有过活动但钩子无事件）。LL 恢复事件后的第一个
+/// 回调会消费此标记并重置引擎修饰键状态——失明期间的按下/抬起可能缺失，
+/// 残留的"按住"位会把后续按键全部误判为组合（Caps 卡住、空格变退格）
+static BLINDNESS_DECLARED: AtomicBool = AtomicBool::new(false);
 /// 钩子线程最近一次收到 LL 回调的进程内毫秒时间戳。
 /// 原始输入回退用它判定失明：超过 [`RAW_FALLBACK_AFTER_MS`] 无回调视为失明
 static LAST_LL_EVENT_MS: AtomicU64 = AtomicU64::new(0);
@@ -192,6 +196,10 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
             }
         }
         let mut out = Vec::new();
+        // 失明恢复：看门狗声明过失明后，恢复的第一个真实事件先重建修饰键状态
+        if BLINDNESS_DECLARED.swap(false, Ordering::Relaxed) {
+            ctx.engine.reset_mods();
+        }
         handled = ctx.engine.handle(ev, &ctx.shared, &mut out);
         if !out.is_empty() {
             // 注入线程存活期覆盖本线程（见 hook_thread），发送不会悬垂
@@ -408,15 +416,28 @@ fn run_message_pump(
         }
         // 窗口转发：配置窗口线程把失明期流入的键盘消息送进引擎（采集回退主通道）
         if msg.message == WM_APP {
+            let mut relayed_any = false;
             if let Some(rx) = CAPTURE_RELAY_RX.get() {
                 while shared.capture_on.load(Ordering::Relaxed)
                     && let Ok(ev) = rx.try_recv() {
+                    relayed_any = true;
                     log::info!("[窗口转发] 采集事件 code={:#04x} up={}", ev.code, ev.up);
                     HOOK_CTX.with(|cell| {
                         let mut ctx = cell.take().expect("no recurse");
                         let mut out = Vec::new();
                         ctx.engine.handle(ev, &ctx.shared, &mut out);
                         // 采集分支不产出注入事件；防御性丢弃，失明期绝不注入
+                        cell.set(Some(ctx));
+                    });
+                }
+                // 会话结束（引擎上报组合后自动关闭 capture_on）：清掉失明期
+                // 残留的修饰键按住位——用户随后的 Caps/主键抬起事件不会再被
+                // 转发（capture_on 已关），不清理会污染下一场采集（dst 误带
+                // Caps）和失明恢复后的正常打字（Caps 卡住、空格变退格）
+                if relayed_any && !shared.capture_on.load(Ordering::Relaxed) {
+                    HOOK_CTX.with(|cell| {
+                        let mut ctx = cell.take().expect("no recurse");
+                        ctx.engine.reset_mods();
                         cell.set(Some(ctx));
                     });
                 }
@@ -451,6 +472,7 @@ fn run_message_pump(
                 let activity = crate::had_keyboard_activity() || crate::any_key_down();
                 if activity && seen_now == last_seen {
                     blind_ticks += 1;
+                    BLINDNESS_DECLARED.store(true, Ordering::Relaxed);
                     if blind_ticks >= WATCHDOG_BLIND_TICKS {
                         log::warn!("[钩子诊断] 检测到按键活动但钩子未收到事件，疑似被摘除/挤吞，重装钩子");
                         match hook.reinstall() {

@@ -127,6 +127,19 @@ fn main() -> Result<()> {
     let (exit_tx, exit_rx) = unbounded::<()>();
     let backend = select_and_spawn_backend(&shared, exit_rx)?;
 
+    // --test-capture 自测模式：不开托盘，直接打开配置窗口并自动进入
+    // 原始键位采集，供 scripts/smoke-capture.sh 注入按键做端到端断言
+    if std::env::args().any(|a| a == "--test-capture") {
+        log::info!("[自测] --test-capture 模式启动");
+        config_ui::open(Arc::clone(&shared), config_ui::OpenMode::AutoCaptureSrc);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while std::time::Instant::now() < deadline && shared.ui_open.load(std::sync::atomic::Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        backend.shutdown();
+        return Ok(());
+    }
+
     // 初始化系统托盘（主线程阻塞在事件循环，直到用户点退出）。
     // 无论托盘正常返回还是初始化失败，都先收尾后端线程再退出
     let tray_result = init_tray(exit_tx, shared);

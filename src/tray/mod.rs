@@ -122,7 +122,10 @@ pub fn init_tray(exit_tx: Sender<()>, shared: Arc<AppShared>) -> Result<()> {
                     *control_flow = ControlFlow::Exit;
                 } else if event.id == config_i.id() {
                     // 打开按键映射配置窗口（独立线程，重复点击不会重复开窗）
-                    crate::config_ui::open(std::sync::Arc::clone(&shared));
+                    crate::config_ui::open(
+                        std::sync::Arc::clone(&shared),
+                        crate::config_ui::OpenMode::Normal,
+                    );
                 } else if event.id == autostart_i.id() {
                     // 菜单已先行翻转勾选态，这里按新状态写注册表；失败则回滚勾选
                     let checked = autostart_i.is_checked();

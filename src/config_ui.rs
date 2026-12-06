@@ -68,14 +68,24 @@ unsafe extern "system" fn ui_capture_hook(code: i32, wparam: WPARAM, lparam: LPA
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
+/// 配置窗口打开模式
+#[derive(Clone, Copy)]
+pub enum OpenMode {
+    /// 托盘菜单正常打开
+    Normal,
+    /// `--test-capture` 自测：打开后自动进入"原始键位"采集
+    /// （自动化冒烟测试用，无人工点击）
+    AutoCaptureSrc,
+}
+
 /// 打开配置窗口；若已打开则忽略（单实例）
-pub fn open(shared: Arc<AppShared>) {
+pub fn open(shared: Arc<AppShared>, mode: OpenMode) {
     if shared.ui_open.swap(true, Ordering::SeqCst) {
         return;
     }
     std::thread::spawn(move || {
         log::info!("打开按键配置窗口");
-        if let Err(e) = run_ui(std::sync::Arc::clone(&shared)) {
+        if let Err(e) = run_ui(std::sync::Arc::clone(&shared), mode) {
             log::error!("配置窗口出错: {e:#}");
             crate::fatal_dialog("nuna 配置窗口出错", &format!("{e:#}"));
         }
@@ -133,7 +143,7 @@ fn update_hint(hint: &nwg::Label, src: Option<Combo>, dst: Option<Combo>) {
 }
 
 #[expect(clippy::too_many_lines, reason = "nwg 窗口构建：控件声明与事件绑定按创建顺序成对出现，拆分会割裂构建流程")]
-fn run_ui(shared: Arc<AppShared>) -> Result<(), nwg::NwgError> {
+fn run_ui(shared: Arc<AppShared>, mode: OpenMode) -> Result<(), nwg::NwgError> {
     nwg::init()?;
 
     // nwg 控件创建时若全局字体为 None，会 WM_SETFONT(NULL) → 控件回落到遗留
@@ -320,6 +330,15 @@ fn run_ui(shared: Arc<AppShared>) -> Result<(), nwg::NwgError> {
         dst: None,
         capturing: None,
     });
+
+    if matches!(mode, OpenMode::AutoCaptureSrc) {
+        // --test-capture 自测模式：等价于人工点了一次"采集"按钮
+        // （线程域钩子已装好，注入的按键经窗口消息流入即可被转发采集）
+        state.borrow_mut().capturing = Some(Slot::Src);
+        shared.capture_on.store(true, Ordering::SeqCst);
+        src_txt.set_text("请按下组合键…（Esc 取消）");
+        log::info!("[自测] 已自动进入原始键位采集，等待注入按键");
+    }
 
     let window_handle = window.handle;
     let handler = nwg::full_bind_event_handler(&window_handle, move |evt, _data, handle| {

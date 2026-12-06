@@ -165,6 +165,12 @@ impl Engine {
                 };
                 let _ = shared.capture_tx.send(msg);
                 shared.capture_on.store(false, Ordering::Relaxed);
+                // 会话结束即自清：capture_mods 的粘性不能跨会话——会话间
+                // 若无事件到达引擎（LL 失明期常态），prev_capturing 保持
+                // true，下一场采集不会重新继承 held_mods，而是沿用本场
+                // 的修饰键集合（"映射为"误带 Caps 的根源）
+                self.capture_mods = 0;
+                self.prev_capturing = false;
             }
             return true;
         }
@@ -231,6 +237,20 @@ impl Engine {
         while let Some(entry) = self.injected.pop() {
             out.extend(mapping::mapping_ups(&entry.mapping));
         }
+    }
+
+    /// 清空修饰键跟踪状态（`held_mods` + Caps 单击作废标记）。
+    /// 用于事件流中断后的状态重建：LL 钩子失明期间修饰键的按下/抬起
+    /// 事件可能缺失（如失明中采集会话结束时 Caps 的 UP 没进引擎），
+    /// 残留的"按住"位会让后续按键全部被误判为组合（Caps 卡住、空格变退格）
+    pub fn reset_mods(&mut self) {
+        if self.held_mods != 0 || self.caps_tap_armed {
+            log::warn!("[状态重置] 清理失明期残留的修饰键状态: held_mods={:#06x}", self.held_mods);
+        }
+        self.held_mods = 0;
+        self.caps_tap_armed = false;
+        self.capture_mods = 0;
+        self.prev_capturing = false;
     }
 
     /// 抬起所有"命中组合包含指定修饰键位"的注入条目（该修饰键被松开时调用）。
@@ -434,6 +454,80 @@ mod tests {
         assert!(!eng.handle(down(0x01), &shared, &mut out), "Esc down 放行");
         assert!(!eng.handle(up(0x01), &shared, &mut out), "Esc up 放行");
         assert_eq!(out.len(), 0, "Esc 独立放行不应产生注入");
+    }
+
+    /// 失明残留治理：Caps 的 `UP` 因事件流中断丢失后，`reset_mods` 必须让
+    /// 后续普通打字恢复原样（不再被误判为 Caps 组合——空格变退格的修复）
+    #[test]
+    fn reset_mods_clears_stale_caps_from_interrupted_stream() {
+        // Caps+Space → Backspace 的映射在场
+        let m = KeyMapping {
+            src_mods: M_CAPS,
+            src_code: 0x39, // Space
+            src_ext: false,
+            dst_mods: 0,
+            dst_code: 0x0E, // Backspace
+            dst_ext: false,
+        };
+        let shared = shared_with(vec![m]);
+        let mut eng = Engine::new();
+        let mut out = Vec::new();
+
+        // Caps 按下后事件流中断（失明），UP 永远没有到达引擎
+        assert!(eng.handle(down(0x3A), &shared, &mut out), "Caps 按下吞掉");
+        assert_eq!(out.len(), 0);
+
+        // 状态重置（失明恢复 / 转发采集会话结束时调用）
+        eng.reset_mods();
+
+        // 此后普通空格必须原样放行，绝不能因残留 Caps 位变成退格注入
+        assert!(!eng.handle(down(0x39), &shared, &mut out), "重置后空格按下调放行");
+        assert!(!eng.handle(up(0x39), &shared, &mut out), "重置后空格抬起放行");
+        assert_eq!(out.len(), 0, "重置后普通按键不得产生任何注入");
+    }
+
+    /// 采集会话结束必须自清粘性修饰键：会话间无事件到达引擎时（LL 失明期
+    /// 常态），下一场采集不得沿用上一场的 `capture_mods`（"映射为"误带 Caps）
+    #[test]
+    fn capture_session_end_clears_sticky_mods() {
+        use std::sync::atomic::Ordering as AtomicOrdering;
+
+        let shared = shared_with(vec![]);
+        let mut eng = Engine::new();
+        let mut out = Vec::new();
+
+        // 会话 1：Caps+H —— 上报后自动结束会话
+        shared.capture_on.store(true, AtomicOrdering::Relaxed);
+        assert!(eng.handle(down(0x3A), &shared, &mut out), "Caps 修饰键吞掉");
+        assert!(eng.handle(down(0x23), &shared, &mut out), "H 主键吞掉");
+        assert!(!shared.capture_on.load(AtomicOrdering::Relaxed), "上报后自动退出采集");
+
+        // 会话间无任何事件流入引擎（失明期），钩子线程在转发会话结束时
+        // 调 reset_mods 清掉脏 held_mods（真实链路见 llhook 的 WM_APP 分支）
+        eng.reset_mods();
+
+        // 直接开第二场采集按 ←
+        shared.capture_on.store(true, AtomicOrdering::Relaxed);
+        assert!(eng.handle(
+            KeyEvent { code: 0x4B, ext: true, up: false },
+            &shared,
+            &mut out
+        ));
+        assert!(!shared.capture_on.load(AtomicOrdering::Relaxed), "第二场同样上报后退出");
+
+        // 第一条：Caps+H；第二条必须是裸 ←（mods=0，不得残留会话 1 的 Caps 位）
+        match shared.capture_rx.try_recv() {
+            Ok(CaptureMsg::Combo { mods, code, .. }) => {
+                assert_eq!((mods, code), (M_CAPS, 0x23), "会话 1 组合应为 Caps+H");
+            }
+            other => panic!("会话 1 应上报组合，实际 {other:?}"),
+        }
+        match shared.capture_rx.try_recv() {
+            Ok(CaptureMsg::Combo { mods, code, ext }) => {
+                assert_eq!((mods, code, ext), (0, 0x4B, true), "会话 2 应为裸 ←，不得带 Caps");
+            }
+            other => panic!("会话 2 应上报组合，实际 {other:?}"),
+        }
     }
 
     /// 真实修饰键组合命中（Ctrl+X→Home）：注入前抵消抬起 Ctrl，松开时按需恢复
