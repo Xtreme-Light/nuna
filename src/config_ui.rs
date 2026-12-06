@@ -16,7 +16,10 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
-use windows::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VK_TO_VSC, MapVirtualKeyW};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    MAPVK_VK_TO_VSC, MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, VK_CAPITAL, VK_NUMLOCK, VK_SCROLL, VIRTUAL_KEY,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, MessageBoxW, SetWindowsHookExW, IDYES, MB_ICONQUESTION, MB_YESNO,
     UnhookWindowsHookEx, WH_KEYBOARD,
@@ -130,7 +133,7 @@ struct UiState {
 fn update_hint(hint: &nwg::Label, src: Option<Combo>, dst: Option<Combo>) {
     let text = match (src, dst) {
         (None, None) => {
-            "点\"采集\"后直接按组合键（修饰键按过即计入，如按 CapsLock 后再按 C；Esc 取消）。保存后立即生效。"
+            "点\"采集\"后直接按组合键（修饰键按过即计入，如按 CapsLock 后再按 C；Esc 取消）。添加后立即生效。"
                 .to_string()
         }
         (Some(s), Some(d)) => {
@@ -144,6 +147,9 @@ fn update_hint(hint: &nwg::Label, src: Option<Combo>, dst: Option<Combo>) {
 
 #[expect(clippy::too_many_lines, reason = "nwg 窗口构建：控件声明与事件绑定按创建顺序成对出现，拆分会割裂构建流程")]
 fn run_ui(shared: Arc<AppShared>, mode: OpenMode) -> Result<(), nwg::NwgError> {
+    // 进入配置窗口前记录锁定键状态，退出时还原（失明期采集可能透传切换它们）
+    let lock_state = record_lock_toggles();
+
     nwg::init()?;
 
     // nwg 控件创建时若全局字体为 None，会 WM_SETFONT(NULL) → 控件回落到遗留
@@ -165,6 +171,7 @@ fn run_ui(shared: Arc<AppShared>, mode: OpenMode) -> Result<(), nwg::NwgError> {
         .title("nuna 按键映射配置")
         .flags(nwg::WindowFlags::WINDOW | nwg::WindowFlags::VISIBLE)
         .build(&mut window)?;
+    set_window_icons(&window);
 
     let mut lbl_src = nwg::Label::default();
     nwg::Label::builder()
@@ -224,7 +231,7 @@ fn run_ui(shared: Arc<AppShared>, mode: OpenMode) -> Result<(), nwg::NwgError> {
 
     let mut hint = nwg::Label::default();
     nwg::Label::builder()
-        .text("点\"采集\"后直接按组合键（修饰键按过即计入，如按 CapsLock 后再按 C；Esc 取消）。保存后立即生效。")
+        .text("点\"采集\"后直接按组合键（修饰键按过即计入，如按 CapsLock 后再按 C；Esc 取消）。添加后立即生效。")
         .size((620, 20))
         .position((12, 84))
         .parent(&window)
@@ -350,11 +357,16 @@ fn run_ui(shared: Arc<AppShared>, mode: OpenMode) -> Result<(), nwg::NwgError> {
                     shared.capture_on.store(true, Ordering::SeqCst);
                     src_txt.set_text("请按下组合键…（Esc 取消）");
                     status.set_text("");
+                    // 采集状态可视化：按钮变文案、禁用另一槽位避免误触
+                    cap_src_btn.set_text("采集中…按组合键");
+                    cap_dst_btn.set_enabled(false);
                 } else if handle == cap_dst_btn {
                     state.borrow_mut().capturing = Some(Slot::Dst);
                     shared.capture_on.store(true, Ordering::SeqCst);
                     dst_txt.set_text("请按下组合键…（Esc 取消）");
                     status.set_text("");
+                    cap_dst_btn.set_text("采集中…按组合键");
+                    cap_src_btn.set_enabled(false);
                 } else if handle == add_btn {
                     let mut st = state.borrow_mut();
                     if let (Some(src), Some(dst)) = (st.src, st.dst) {
@@ -380,12 +392,12 @@ fn run_ui(shared: Arc<AppShared>, mode: OpenMode) -> Result<(), nwg::NwgError> {
                                 st.rows.remove(pos);
                                 st.rows.push(new_row);
                                 refresh_list(&list, &st.rows);
-                                status.set_text("已覆盖原有映射（尚未保存）");
+                                status.set_text(&apply_status(&shared, &st.rows, "已覆盖原有映射"));
                             }
                             None => {
                                 st.rows.push(new_row);
                                 refresh_list(&list, &st.rows);
-                                status.set_text("已添加到列表（尚未保存）");
+                                status.set_text(&apply_status(&shared, &st.rows, "已添加"));
                             }
                         }
                         st.src = None;
@@ -402,7 +414,7 @@ fn run_ui(shared: Arc<AppShared>, mode: OpenMode) -> Result<(), nwg::NwgError> {
                         if idx < st.rows.len() {
                             st.rows.remove(idx);
                             refresh_list(&list, &st.rows);
-                            status.set_text("已删除（尚未保存）");
+                            status.set_text(&apply_status(&shared, &st.rows, "已删除"));
                         }
                     } else {
                         status.set_text("请先在列表中选中一行");
@@ -411,19 +423,10 @@ fn run_ui(shared: Arc<AppShared>, mode: OpenMode) -> Result<(), nwg::NwgError> {
                     let mut st = state.borrow_mut();
                     st.rows = mapping::default_mappings();
                     refresh_list(&list, &st.rows);
-                    status.set_text("已恢复默认键位（尚未保存）");
+                    status.set_text(&apply_status(&shared, &st.rows, "已恢复默认键位"));
                 } else if handle == save_btn {
                     let st = state.borrow();
-                    let n = st.rows.len();
-                    match mapping::save_config(&st.rows) {
-                        Ok(()) => {
-                            (*shared.mappings.lock().unwrap_or_else(std::sync::PoisonError::into_inner)).clone_from(&st.rows);
-                            status.set_text(&format!("已保存并应用，共 {n} 条映射"));
-                        }
-                        Err(e) => {
-                            status.set_text(&format!("保存失败：{e}"));
-                        }
-                    }
+                    status.set_text(&apply_status(&shared, &st.rows, "已保存并应用"));
                 }
             }
             Event::OnTimerTick => {
@@ -434,6 +437,11 @@ fn run_ui(shared: Arc<AppShared>, mode: OpenMode) -> Result<(), nwg::NwgError> {
                         && let Ok(msg) = shared.capture_rx.try_recv() {
                             let mut st = state.borrow_mut();
                             st.capturing = None;
+                            // 采集结束：恢复按钮状态
+                            cap_src_btn.set_text("采集");
+                            cap_dst_btn.set_text("采集");
+                            cap_src_btn.set_enabled(true);
+                            cap_dst_btn.set_enabled(true);
                             match msg {
                                 CaptureMsg::Combo { mods, code, ext } => {
                                     let c = Combo { mods, code, ext };
@@ -474,7 +482,148 @@ fn run_ui(shared: Arc<AppShared>, mode: OpenMode) -> Result<(), nwg::NwgError> {
         }
     }
     UI_SHARED.with(|s| *s.borrow_mut() = None);
+    restore_lock_toggles(&lock_state);
     Ok(())
+}
+
+/// 锁定键状态快照与还原：失明期采集会透传切换大写/数字/滚动锁定，
+/// 退出配置窗口时还原为进入前的状态，免去用户手动归置
+fn record_lock_toggles() -> [(u16, bool); 3] {
+    fn on(vk: u16) -> bool {
+        // SAFETY: 无副作用参数，仅读取本线程消息队列视角的键位开关态
+        unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(i32::from(vk)) & 1 != 0 }
+    }
+    [
+        (VK_CAPITAL.0, on(VK_CAPITAL.0)),
+        (VK_NUMLOCK.0, on(VK_NUMLOCK.0)),
+        (VK_SCROLL.0, on(VK_SCROLL.0)),
+    ]
+}
+
+/// 把与快照不一致的锁定键切换回进入前状态（注入一次点按；
+/// 注入事件带 `LLKHF_INJECTED`，本程序钩子按设计放行、不会触发映射）
+fn restore_lock_toggles(before: &[(u16, bool); 3]) {
+    for &(vk, was_on) in before {
+        // SAFETY: 无副作用参数，仅读取键位开关态
+        let now_on =
+            unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(i32::from(vk)) & 1 }
+                != 0;
+        if now_on != was_on {
+            inject_toggle_tap(vk);
+            log::info!("[锁定键还原] vk={vk:#04x} 还原为 {was_on}");
+        }
+    }
+}
+
+/// 注入一次锁定键点按（按下+抬起）。VK 模式注入对切换键最可靠；
+/// `NumLock` 需要 `EXTENDEDKEY`（E0 前缀语义）
+fn inject_toggle_tap(vk: u16) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::KEYBD_EVENT_FLAGS;
+    let mk = |up: bool| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(vk),
+                wScan: 0,
+                dwFlags: {
+                    let mut f = KEYBD_EVENT_FLAGS::default();
+                    if up {
+                        f |= KEYEVENTF_KEYUP;
+                    }
+                    if vk == VK_NUMLOCK.0 {
+                        f |= KEYEVENTF_EXTENDEDKEY;
+                    }
+                    f
+                },
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    let inputs = [mk(false), mk(true)];
+    let cb = i32::try_from(std::mem::size_of::<INPUT>()).expect("INPUT 大小必在 i32 范围内");
+    // SAFETY: inputs 为合法 INPUT 切片，cbSize 为单个结构体大小（SendInput 约定）
+    let sent = unsafe { SendInput(&inputs, cb) };
+    if sent != 2 {
+        log::error!("[锁定键还原] 注入 vk={vk:#04x} 失败（返回 {sent}）");
+    }
+}
+
+/// 为配置窗口设置标题栏/任务栏图标（nwg 窗口默认无图标，用户反馈缺失）。
+/// 内嵌 nuna.ico 释放到临时目录后 `LoadImageW` 加载，大小图标各设一次
+#[expect(
+    clippy::as_conversions,
+    reason = "WPARAM/LPARAM 承载系统句柄/常量的宽度转换，值域由 Win32 消息约定保证"
+)]
+fn set_window_icons(window: &nwg::Window) {
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTSIZE, LR_LOADFROMFILE, LoadImageW,
+        SendMessageW, WM_SETICON,
+    };
+    let Some(raw) = window.handle.hwnd() else {
+        return;
+    };
+    let hwnd = HWND(raw.cast::<core::ffi::c_void>());
+    let path = std::env::temp_dir().join("nuna-window-icon.ico");
+    if std::fs::write(&path, crate::tray::ICON_BYTES).is_err() {
+        log::warn!("[窗口图标] 释放临时图标文件失败");
+        return;
+    }
+    let wide: Vec<u16> = path
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    for which in [ICON_SMALL, ICON_BIG] {
+        // SAFETY: wide 以 NUL 结尾且调用期间存活；文件刚写入成功
+        let h = unsafe {
+            LoadImageW(
+                None,
+                PCWSTR::from_raw(wide.as_ptr()),
+                IMAGE_ICON,
+                0,
+                0,
+                LR_LOADFROMFILE | LR_DEFAULTSIZE,
+            )
+        };
+        let Ok(h) = h else {
+            log::warn!("[窗口图标] LoadImageW 失败");
+            return;
+        };
+        // SAFETY: hwnd 来自本窗口句柄，h 为刚加载的合法图标句柄
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(which as usize)),
+                Some(LPARAM(h.0 as isize)),
+            );
+        }
+    }
+    log::info!("[窗口图标] 已设置标题栏/任务栏图标");
+}
+
+/// 保存映射表到 config.json 并即时替换拦截线程正在使用的表。
+/// v0.1.2-test.2 起"添加/删除/恢复默认"都自动生效——此前仅在点"保存并应用"
+/// 时才替换，用户添加后实测不生效（反馈 #2）
+fn apply_now(shared: &AppShared, rows: &[KeyMapping]) -> Result<usize, String> {
+    let n = rows.len();
+    mapping::save_config(rows).map_err(|e| e.to_string())?;
+    (*shared
+        .mappings
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner))
+        .clone_from(&rows.to_vec());
+    Ok(n)
+}
+
+/// `apply_now` 的状态栏文案（成功带条数，失败带原因）
+fn apply_status(shared: &AppShared, rows: &[KeyMapping], action: &str) -> String {
+    match apply_now(shared, rows) {
+        Ok(n) => format!("{action}并生效，共 {n} 条映射"),
+        Err(e) => format!("保存失败：{e}"),
+    }
 }
 
 /// 同源重复映射确认框：返回 true=用本次采集覆盖原映射，false=放弃本次添加

@@ -155,15 +155,17 @@ pub fn init_tray(exit_tx: Sender<()>, shared: Arc<AppShared>) -> Result<()> {
     })
 }
 
-/// 加载自定义托盘图标
-/// 图标内嵌进二进制，避免依赖编译期绝对路径（CI 上编译的 `CARGO_MANIFEST_DIR`
-/// 在用户机器上不存在，曾导致托盘初始化 panic 后整个程序 0xC0000409 闪退）
-///
+/// 内嵌的应用图标字节（托盘与配置窗口标题栏共用）
 /// nuna.ico 由 `examples/gen_icon.rs` 生成（Windows 托盘风格的简化键帽+⇪ 箭头），
 /// 改设计后重跑该 example 即可，无需外部绘图工具。
+pub(crate) const ICON_BYTES: &[u8] = include_bytes!("../../assets/nuna.ico");
+
+/// 加载自定义托盘图标
+/// 图标内嵌进二进制，避免依赖编译期绝对路径（CI 上编译的 `CARGO_MANIFEST_DIR`
+/// 在用户机器上不存在，曾导致托盘初始化 panic 后整个程序 0xC0000409 闪退）。
 fn load_icon() -> tray_icon::Icon {
     let (icon_rgba, icon_width, icon_height) = {
-        let image = image::load_from_memory(include_bytes!("../../assets/nuna.ico"))
+        let image = image::load_from_memory(ICON_BYTES)
             .expect("Failed to decode embedded icon")
             .into_rgba8();
         let (width, height) = image.dimensions();
