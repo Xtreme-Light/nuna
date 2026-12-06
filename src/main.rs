@@ -238,6 +238,48 @@ pub fn init_keyboard_state() {
     });
 }
 
+/// 自上次调用本函数以来，系统层面是否出现过键盘（不含鼠标）按键活动。
+/// 利用 `GetAsyncKeyState` 的"曾被按下"粘滞位（读取即清除、全键扫描不可提前退出），
+/// 供 LLHOOK 看门狗对照钩子事件计数，判定钩子是否被摘除/挤吞（失明）
+pub fn had_keyboard_activity() -> bool {
+    // 鼠标键 VK 0x01-0x07 走鼠标钩子链，与本键盘钩子无关，排除以免误报
+    const MOUSE: [u16; 6] = [0x01, 0x02, 0x04, 0x05, 0x06, 0x07];
+    let mut activity = false;
+    for code in 1u16..=255u16 {
+        if MOUSE.contains(&code) {
+            continue;
+        }
+        // SAFETY: 无副作用参数，仅读取异步键态并清粘滞位
+        let state = unsafe {
+            windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(i32::from(code))
+        };
+        if state & 1 != 0 {
+            activity = true;
+        }
+    }
+    activity
+}
+
+/// 当前是否有键盘按键（不含鼠标）处于按住状态（看门狗失明检测的可靠信号：
+/// MSB 实时位可靠，粘滞位可能被其他消费者清掉）。采集/组合键场景下用户会
+/// 按住按键超过看门狗周期，足以被 1 秒采样捕捉
+pub fn any_key_down() -> bool {
+    const MOUSE: [u16; 6] = [0x01, 0x02, 0x04, 0x05, 0x06, 0x07];
+    for code in 1u16..=255u16 {
+        if MOUSE.contains(&code) {
+            continue;
+        }
+        // SAFETY: 无副作用参数，仅读取异步键态
+        let state = unsafe {
+            windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(i32::from(code))
+        };
+        if state < 0 {
+            return true;
+        }
+    }
+    false
+}
+
 /// 检查当前是否所有按键都处于释放状态（启动 armed 门控用）
 pub fn are_all_keys_released() -> bool {
     const WEIRD: [u16; 18] = [

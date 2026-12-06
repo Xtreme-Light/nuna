@@ -7,12 +7,66 @@
 //! 采集期间拦截线程会把所有按键吞掉只做记录，因此按键不会真的生效
 //! （例如采集 Caps 时不会切换大小写锁定）。
 
-use crate::mapping::{self, CaptureMsg, KeyMapping};
+use crate::engine::llhook;
+use crate::mapping::{self, CaptureMsg, KeyEvent, KeyMapping};
 use crate::AppShared;
 use native_windows_gui as nwg;
 use std::cell::RefCell;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+use windows::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VK_TO_VSC, MapVirtualKeyW};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CallNextHookEx, MessageBoxW, SetWindowsHookExW, IDYES, MB_ICONQUESTION, MB_YESNO,
+    UnhookWindowsHookEx, WH_KEYBOARD,
+};
+
+// 采集钩子回调读共享态用的本线程 Arc<AppShared> 镜像
+// （Win32 回调是自由函数，拿不到 run_ui 的闭包捕获）
+thread_local! {
+    static UI_SHARED: RefCell<Option<Arc<AppShared>>> = const { RefCell::new(None) };
+}
+
+/// 配置窗口线程域 `WH_KEYBOARD` 钩子：把流入本线程窗口（焦点所在）的键盘
+/// 消息转发给引擎做采集（SharpKeys 同思路——采集走焦点窗口自身消息，
+/// 不依赖全局钩子）。LL 钩子健康时会吞掉采集期按键（消息不再流入窗口，
+/// 本钩子自然静默）；LL 失明时消息照常流入，本钩子成为采集的唯一来源。
+/// 两条路径天然互斥，不会重复上报
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "Win32 回调 ABI 的宽度转换：wParam 承载 VK 码（0..=255）、lParam 位域布局由消息约定保证（高位标志位按位提取不关心符号）"
+)]
+unsafe extern "system" fn ui_capture_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 {
+        let capturing = UI_SHARED.with(|s| {
+            s.borrow()
+                .as_ref()
+                .is_some_and(|sh| sh.capture_on.load(Ordering::SeqCst))
+        });
+        if capturing {
+            let vk = wparam.0 as u16;
+            let lp = lparam.0 as u32;
+            // lParam 布局同 WM_KEYDOWN：16-23 位扫描码、24 位扩展、31 位抬起
+            let mut scan = ((lp >> 16) & 0xFF) as u16;
+            if scan == 0 {
+                // SAFETY: 无副作用参数，仅查询静态映射表
+                scan = unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC) } as u16;
+            }
+            if scan != 0 {
+                llhook::relay_capture_event(KeyEvent {
+                    code: scan,
+                    ext: (lp >> 24) & 1 != 0,
+                    up: (lp >> 31) & 1 != 0,
+                });
+            }
+        }
+    }
+    // SAFETY: 参数原样按值转发给钩子链下一环，纯转发不吞事件
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
 
 /// 打开配置窗口；若已打开则忽略（单实例）
 pub fn open(shared: Arc<AppShared>) {
@@ -244,6 +298,18 @@ fn run_ui(shared: Arc<AppShared>) -> Result<(), nwg::NwgError> {
         .active(true) // nwg 默认 active:false，不启动则 OnTimerTick 永不触发，capture_rx 无人轮询
         .build(&mut timer)?;
 
+    // 采集回退钩子（SharpKeys 思路）：本线程（持有焦点的配置窗口）装线程域
+    // WH_KEYBOARD 钩子，LL 失明期把窗口键盘消息转发给引擎，采集不中断
+    UI_SHARED.with(|s| *s.borrow_mut() = Some(Arc::clone(&shared)));
+    // SAFETY: 无参数，仅返回当前线程 id
+    let ui_tid = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+    // SAFETY: dwThreadId 传当前线程 id（0 会变成全局钩子）；本线程即将进入
+    // dispatch_thread_events 消息循环，线程域钩子在其中被调度
+    let ui_hook = unsafe { SetWindowsHookExW(WH_KEYBOARD, Some(ui_capture_hook), None, ui_tid) };
+    if let Err(e) = &ui_hook {
+        log::error!("[采集回退] 安装线程域键盘钩子失败: {e}");
+    }
+
     // 初始状态 = 拦截线程当前正在使用的映射
     let init_rows = shared.mappings.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
     refresh_list(&list, &init_rows);
@@ -273,16 +339,36 @@ fn run_ui(shared: Arc<AppShared>) -> Result<(), nwg::NwgError> {
                 } else if handle == add_btn {
                     let mut st = state.borrow_mut();
                     if let (Some(src), Some(dst)) = (st.src, st.dst) {
-                        st.rows.push(KeyMapping {
+                        let new_row = KeyMapping {
                             src_mods: src.mods,
                             src_code: src.code,
                             src_ext: src.ext,
                             dst_mods: dst.mods,
                             dst_code: dst.code,
                             dst_ext: dst.ext,
-                        });
-                        refresh_list(&list, &st.rows);
-                        status.set_text("已添加到列表（尚未保存）");
+                        };
+                        // 同源查重：同一原始键位只允许一条映射（与引擎的精确匹配
+                        // 语义一致），重复录入时询问覆盖还是放弃
+                        match st.rows.iter().position(|m| {
+                            m.src_mods == src.mods
+                                && m.src_code == src.code
+                                && m.src_ext == src.ext
+                        }) {
+                            Some(pos) if !ask_overwrite(&src.display(), &st.rows[pos].dst_display()) => {
+                                status.set_text("已放弃本次添加");
+                            }
+                            Some(pos) => {
+                                st.rows.remove(pos);
+                                st.rows.push(new_row);
+                                refresh_list(&list, &st.rows);
+                                status.set_text("已覆盖原有映射（尚未保存）");
+                            }
+                            None => {
+                                st.rows.push(new_row);
+                                refresh_list(&list, &st.rows);
+                                status.set_text("已添加到列表（尚未保存）");
+                            }
+                        }
                         st.src = None;
                         st.dst = None;
                         src_txt.set_text("（未采集）");
@@ -362,7 +448,36 @@ fn run_ui(shared: Arc<AppShared>) -> Result<(), nwg::NwgError> {
 
     nwg::dispatch_thread_events();
     nwg::unbind_event_handler(&handler);
+    if let Ok(h) = ui_hook {
+        // SAFETY: 句柄来自 SetWindowsHookExW 且未卸载过（此处为唯一卸载点）
+        unsafe {
+            let _ = UnhookWindowsHookEx(h);
+        }
+    }
+    UI_SHARED.with(|s| *s.borrow_mut() = None);
     Ok(())
+}
+
+/// 同源重复映射确认框：返回 true=用本次采集覆盖原映射，false=放弃本次添加
+fn ask_overwrite(src_display: &str, existing_dst: &str) -> bool {
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+    let text = format!(
+        "原始键位「{src_display}」已有映射（→ {existing_dst}）。\n\n\
+         是：用本次采集的映射覆盖\n\
+         否：放弃本次添加"
+    );
+    let (text, title) = (wide(&text), wide("nuna 重复映射"));
+    // SAFETY: UTF-16 缓冲区以 NUL 结尾（wide() 保证），且在调用期间保持存活
+    unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR::from_raw(text.as_ptr()),
+            PCWSTR::from_raw(title.as_ptr()),
+            MB_YESNO | MB_ICONQUESTION,
+        ) == IDYES
+    }
 }
 
 /// 重建列表内容（两列：原始键位 / 映射为）

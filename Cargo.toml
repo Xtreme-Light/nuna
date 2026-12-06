@@ -11,6 +11,7 @@ windows = { version = "0.61.3", features = [
     "Win32_Foundation",
     "Win32_System_Threading",         # 等待提权子进程退出（装驱动/清理）
     "Win32_System_SystemInformation", # GetLocalTime（清理备份文件名时间戳）
+    "Win32_UI_Input",                  # Raw Input（WM_INPUT 采集回退）
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Shell", # ShellExecuteExW：自提权（驱动安装器/清理子进程）
