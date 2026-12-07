@@ -47,6 +47,9 @@ pub struct AppShared {
     pub mappings: Mutex<Vec<KeyMapping>>,
     /// `CapsLock` 单击行为（内置映射项，按键配置窗口下拉框可改）
     pub tap_action: Mutex<mapping::TapAction>,
+    /// 生效键盘（仅驱动模式有效）：Interception 硬件 ID 列表，空 = 全部键盘。
+    /// 变更后需重启 nuna 生效（驱动后端在启动时构建拦截选择集）
+    pub keyboards: Mutex<Vec<String>>,
     /// 采集模式：开启后后端只记录按下的组合并上报，不下发任何按键
     pub capture_on: AtomicBool,
     /// 采集结果通道（后端线程 -> 配置窗口）
@@ -114,21 +117,27 @@ fn main() -> Result<()> {
     log::info!("程序启动中...");
 
     // 加载键位映射配置（无文件时使用默认）
-    let (mappings, tap_action, warn) = mapping::load_config();
+    let (mappings, tap_action, keyboards, warn) = mapping::load_config();
     if let Some(w) = warn {
         log::warn!("{w}");
         fatal_dialog("nuna 配置文件异常", &w);
     }
     log::info!(
-        "已加载 {} 条按键映射，Caps 单击行为: {}",
+        "已加载 {} 条按键映射，Caps 单击行为: {}，生效键盘: {}",
         mappings.len(),
-        tap_action.display()
+        tap_action.display(),
+        if keyboards.is_empty() {
+            "全部".to_string()
+        } else {
+            format!("{} 个指定设备（驱动模式）", keyboards.len())
+        }
     );
 
     let (capture_tx, capture_rx) = unbounded();
     let shared = Arc::new(AppShared {
         mappings: Mutex::new(mappings),
         tap_action: Mutex::new(tap_action),
+        keyboards: Mutex::new(keyboards),
         capture_on: AtomicBool::new(false),
         capture_tx,
         capture_rx,

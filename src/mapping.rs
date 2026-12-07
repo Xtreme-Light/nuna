@@ -120,18 +120,19 @@ impl std::fmt::Display for TapAction {
 }
 
 /// 读取配置；文件不存在 => 默认映射；解析失败 => 返回警告 + 默认映射。
-/// `tap_action` 缺省时回落默认（Esc），兼容旧版 config.json
-pub fn load_config() -> (Vec<KeyMapping>, TapAction, Option<String>) {
+/// `tap_action`/`keyboards` 缺省时回落默认，兼容旧版 config.json
+pub fn load_config() -> (Vec<KeyMapping>, TapAction, Vec<String>, Option<String>) {
     let path = config_path();
     if !path.exists() {
-        return (default_mappings(), TapAction::default(), None);
+        return (default_mappings(), TapAction::default(), Vec::new(), None);
     }
     match std::fs::read_to_string(&path) {
         Ok(text) => match serde_json::from_str::<ConfigFile>(&text) {
-            Ok(cfg) => (cfg.mappings, cfg.tap_action, None),
+            Ok(cfg) => (cfg.mappings, cfg.tap_action, cfg.keyboards, None),
             Err(e) => (
                 default_mappings(),
                 TapAction::default(),
+                Vec::new(),
                 Some(format!(
                     "config.json 解析失败：{e}\n已回退到默认键位配置。"
                 )),
@@ -140,16 +141,22 @@ pub fn load_config() -> (Vec<KeyMapping>, TapAction, Option<String>) {
         Err(e) => (
             default_mappings(),
             TapAction::default(),
+            Vec::new(),
             Some(format!("config.json 读取失败：{e}\n已回退到默认键位配置。")),
         ),
     }
 }
 
-pub fn save_config(mappings: &[KeyMapping], tap_action: TapAction) -> std::io::Result<()> {
+pub fn save_config(
+    mappings: &[KeyMapping],
+    tap_action: TapAction,
+    keyboards: &[String],
+) -> std::io::Result<()> {
     let cfg = ConfigFile {
         version: 1,
         mappings: mappings.to_vec(),
         tap_action,
+        keyboards: keyboards.to_vec(),
     };
     let text = serde_json::to_string_pretty(&cfg)
         .map_err(std::io::Error::other)?;
@@ -162,6 +169,9 @@ struct ConfigFile {
     mappings: Vec<KeyMapping>,
     #[serde(default)]
     tap_action: TapAction,
+    /// 生效键盘（仅驱动模式有效）：Interception 硬件 ID 列表，空 = 全部键盘
+    #[serde(default)]
+    keyboards: Vec<String>,
 }
 
 // ---------------------------------------------------------------- 构造注入序列
@@ -398,20 +408,23 @@ mod tests {
             version: 1,
             mappings: ms.clone(),
             tap_action: TapAction::Backspace,
+            keyboards: vec!["HID\\VID_046D&PID_C31C".to_string()],
         };
         let text = serde_json::to_string(&cfg).unwrap();
         let back: ConfigFile = serde_json::from_str(&text).unwrap();
         assert_eq!(back.mappings, ms);
         assert_eq!(back.tap_action, TapAction::Backspace);
+        assert_eq!(back.keyboards, cfg.keyboards);
     }
 
-    /// 旧版 `config.json`（无 `tap_action` 字段）必须回落默认 Esc，不报错
+    /// 旧版 `config.json`（无 `tap_action`/`keyboards` 字段）必须回落默认，不报错
     #[test]
     fn config_without_tap_action_falls_back_to_esc() {
         let text = r#"{"version":1,"mappings":[]}"#;
         let back: ConfigFile = serde_json::from_str(text).unwrap();
         assert_eq!(back.tap_action, TapAction::Esc);
         assert_eq!(back.mappings, Vec::new());
+        assert!(back.keyboards.is_empty(), "无 keyboards 字段 = 全部键盘");
     }
 
     #[test]

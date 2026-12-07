@@ -273,6 +273,52 @@ fn run_ui(shared: Arc<AppShared>, mode: OpenMode) -> Result<(), nwg::NwgError> {
         .selected_index(Some(current_tap_idx))
         .build(&mut tap_combo)?;
 
+    // 生效键盘（仅驱动模式有效）：默认全部；可指定只对某个键盘做映射。
+    // 变更即时保存，重启 nuna 生效（驱动后端启动时构建拦截选择集）
+    let mut kb_lbl = nwg::Label::default();
+    nwg::Label::builder()
+        .text("生效键盘:")
+        .size((62, 22))
+        .position((300, 108))
+        .parent(&window)
+        .flags(nwg::LabelFlags::VISIBLE)
+        .build(&mut kb_lbl)?;
+
+    // (设备号, 硬件 ID)；驱动未装时为空 → 下拉框禁用并提示
+    let kb_devices = crate::engine::interception::enumerate_keyboards();
+    let configured: Vec<String> = shared
+        .keyboards
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let mut kb_items: Vec<String> = vec!["全部键盘（默认）".to_string()];
+    kb_items.extend(kb_devices.iter().map(|(dev, hw)| format!("键盘{dev} · {}", short_kb_name(hw))));
+    // 已配置但当前不在线的设备也列出（提示状态，避免显示与事实不符）
+    let mut selected_kb_idx = 0;
+    for hw in &configured {
+        if let Some(i) = kb_devices.iter().position(|(_, h)| h == hw) {
+            selected_kb_idx = i + 1;
+        } else {
+            kb_items.push(format!("{}（当前不在线）", short_kb_name(hw)));
+            selected_kb_idx = kb_items.len() - 1;
+        }
+    }
+    let kb_combo_enabled = !kb_devices.is_empty();
+    if !kb_combo_enabled {
+        kb_items = vec!["全部（驱动模式下可指定）".to_string()];
+        selected_kb_idx = 0;
+    }
+    let mut kb_combo = nwg::ComboBox::<String>::default();
+    nwg::ComboBox::builder()
+        .size((258, 26))
+        .position((366, 104))
+        .parent(&window)
+        .flags(nwg::ComboBoxFlags::VISIBLE)
+        .collection(kb_items)
+        .selected_index(Some(selected_kb_idx))
+        .build(&mut kb_combo)?;
+    kb_combo.set_enabled(kb_combo_enabled);
+
     let mut list = nwg::ListView::default();
     nwg::ListView::builder()
         .size((620, 262))
@@ -480,6 +526,26 @@ fn run_ui(shared: Arc<AppShared>, mode: OpenMode) -> Result<(), nwg::NwgError> {
                     let st = state.borrow();
                     refresh_list(&list, &st.rows, tap);
                     status.set_text(&apply_status(&shared, &st.rows, "已更新 Caps 单击行为"));
+                } else if handle == kb_combo {
+                    // 索引 0 = 全部键盘；其余 = 对应探测到的硬件 ID。
+                    // （"当前不在线"的尾项不映射回任何设备——保持原配置不动）
+                    let new_ids: Vec<String> = match kb_combo.selection() {
+                        Some(i) if (1..=kb_devices.len()).contains(&i) => {
+                            vec![kb_devices[i - 1].1.clone()]
+                        }
+                        _ => Vec::new(),
+                    };
+                    *shared
+                        .keyboards
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = new_ids;
+                    let st = state.borrow();
+                    let msg = if kb_devices.is_empty() {
+                        "已更新生效键盘".to_string()
+                    } else {
+                        "已更新生效键盘（重启 nuna 后生效，仅驱动模式）".to_string()
+                    };
+                    status.set_text(&apply_status(&shared, &st.rows, &msg));
                 }
             }
             Event::OnTimerTick => {
@@ -666,13 +732,32 @@ fn apply_now(shared: &AppShared, rows: &[KeyMapping]) -> Result<usize, String> {
         .tap_action
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    mapping::save_config(rows, tap).map_err(|e| e.to_string())?;
+    let keyboards = shared
+        .keyboards
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    mapping::save_config(rows, tap, &keyboards).map_err(|e| e.to_string())?;
     (*shared
         .mappings
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner))
         .clone_from(&rows.to_vec());
     Ok(n)
+}
+
+/// 硬件 ID 的短展示名：提取 `VID_xxxx`/`PID_xxxx`（找不到则截断前 20 字符），
+/// 例如 `HID\VID_046D&PID_C31C&...` → `VID_046D PID_C31C`
+fn short_kb_name(hw: &str) -> String {
+    let upper = hw.to_uppercase();
+    let grab = |tag: &str| -> Option<String> {
+        let i = upper.find(tag)?;
+        upper.get(i..i + 8).map(std::string::ToString::to_string)
+    };
+    match (grab("VID_"), grab("PID_")) {
+        (Some(v), Some(p)) => format!("{v} {p}"),
+        _ => upper.chars().take(20).collect(),
+    }
 }
 
 /// 当前 Caps 单击行为（共享态快照）

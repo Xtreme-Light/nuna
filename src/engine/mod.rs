@@ -302,6 +302,7 @@ mod tests {
         AppShared {
             mappings: Mutex::new(mappings),
             tap_action: Mutex::new(mapping::TapAction::default()),
+            keyboards: Mutex::new(Vec::new()),
             capture_on: AtomicBool::new(false),
             capture_tx,
             capture_rx,
