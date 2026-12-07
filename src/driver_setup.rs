@@ -60,9 +60,43 @@ pub fn install_flow() {
 
     match run_installer_elevated() {
         InstallerOutcome::Success => {
+            // 防呆：安装器会同时写入键盘+鼠标两个类过滤器，而鼠标侧
+            // mouse.sys 正是 v0.1.0「USB 鼠标热插拔后失灵」的元凶；
+            // nuna 只订阅键盘事件——装完立即修剪鼠标侧，键盘驱动保留
+            let trim_note = match crate::cleanup::trim_mouse_filter_elevated() {
+                crate::cleanup::ElevatedResult::ExitCode(0) => {
+                    "已自动修剪鼠标侧过滤器（防 USB 鼠标热插拔失灵，\n键盘驱动不受影响）。"
+                        .to_string()
+                }
+                crate::cleanup::ElevatedResult::ExitCode(2) => {
+                    "鼠标侧本就没有过滤器，无需修剪。".to_string()
+                }
+                crate::cleanup::ElevatedResult::ExitCode(_) => {
+                    "鼠标侧过滤器修剪未完成（退出码异常）。\n\
+                     若之后遇到 USB 鼠标热插拔失灵：双击随包的\n\
+                     script\\cleanup-interception.bat 后重启即可。"
+                        .to_string()
+                }
+                crate::cleanup::ElevatedResult::Cancelled => {
+                    "跳过了鼠标侧过滤器的修剪（你取消了第二次 UAC）。\n\
+                     若之后遇到 USB 鼠标热插拔失灵：双击随包的\n\
+                     script\\cleanup-interception.bat 后重启即可。"
+                        .to_string()
+                }
+                crate::cleanup::ElevatedResult::Failed(e) => {
+                    format!(
+                        "鼠标侧过滤器修剪失败：{e}\n\
+                         若之后遇到 USB 鼠标热插拔失灵：双击随包的\n\
+                         script\\cleanup-interception.bat 后重启即可。"
+                    )
+                }
+            };
             let _ = msg_box(
-                "驱动安装成功！重启电脑后 nuna 将自动切换到驱动模式（全场景）。\n\
-                 如需回到免驱动的钩子模式：托盘菜单「清理驱动残留」即可。",
+                &format!(
+                    "驱动安装成功！重启电脑后 nuna 将自动切换到驱动模式（全场景）。\n\
+                     {trim_note}\n\n\
+                     如需回到免驱动的钩子模式：托盘菜单「清理驱动残留」即可。"
+                ),
                 "nuna",
                 MB_OK | MB_ICONINFORMATION,
             );

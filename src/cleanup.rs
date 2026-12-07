@@ -169,16 +169,30 @@ fn local_time_stamp() -> String {
     )
 }
 
-/// 子进程入口：完成两侧清理并以约定退出码结束（0=已清理 2=本来干净 1=失败）
-pub fn run_standalone_child() -> ! {
+/// 清理范围：驱动安装后的防呆只需修剪鼠标侧（v0.1.0 的 USB 鼠标热插拔失灵
+/// 源于鼠标侧 `mouse.sys` 过滤器，nuna 只订阅键盘、鼠标侧纯风险）
+#[derive(Clone, Copy)]
+pub(crate) enum CleanupScope {
+    /// 键盘 + 鼠标两侧全清（托盘「清理驱动残留」）
+    Both,
+    /// 仅修剪鼠标侧过滤器（「安装全场景驱动」完成后的自动防呆）
+    MouseOnly,
+}
+
+/// 子进程入口：按范围清理过滤器并以约定退出码结束（0=已清理 2=本来干净 1=失败）
+pub fn run_standalone_child(scope: CleanupScope) -> ! {
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
     let mut backups = Vec::new();
     let mut changed = false;
-    let result = (|| -> Result<(), String> {
-        for (subkey, filter, keep) in [
+    let sides: &[(&str, &str, &str)] = match scope {
+        CleanupScope::MouseOnly => &[(MOUSE_CLASS_KEY, "mouse", "mouclass")],
+        CleanupScope::Both => &[
             (KEYBOARD_CLASS_KEY, "keyboard", "kbdclass"),
             (MOUSE_CLASS_KEY, "mouse", "mouclass"),
-        ] {
+        ],
+    };
+    let result = (|| -> Result<(), String> {
+        for (subkey, filter, keep) in sides {
             match clean_filter(&hklm, subkey, filter, keep)? {
                 Outcome::Changed { backups: b } => {
                     changed = true;
@@ -258,22 +272,19 @@ pub fn cleanup_flow() {
     }
 }
 
-enum ElevatedResult {
-    ExitCode(u32),
-    /// 用户在 UAC 确认框点了"否"
-    Cancelled,
-    Failed(String),
-}
 
-/// 以 runas 提权重启自身执行 `--cleanup-driver`，阻塞等待其退出码
-fn run_elevated_child() -> ElevatedResult {
+/// 以 runas 提权重启自身执行清理子进程，阻塞等待其退出码
+fn run_elevated_child_ex(scope: CleanupScope) -> ElevatedResult {
     let exe = match std::env::current_exe() {
         Ok(p) => p,
         Err(e) => return ElevatedResult::Failed(format!("获取自身路径失败: {e}")),
     };
     let verb = wide("runas");
     let file = wide(exe.to_string_lossy().as_ref());
-    let params = wide("--cleanup-driver");
+    let params = wide(match scope {
+        CleanupScope::MouseOnly => "--cleanup-driver --mouse-only",
+        CleanupScope::Both => "--cleanup-driver",
+    });
     let mut info = SHELLEXECUTEINFOW {
         cbSize: u32::try_from(std::mem::size_of::<SHELLEXECUTEINFOW>())
             .expect("SHELLEXECUTEINFOW 大小必在 u32 范围内"),
@@ -310,6 +321,25 @@ fn run_elevated_child() -> ElevatedResult {
         return ElevatedResult::Failed("等待清理进程结束时出错".into());
     }
     ElevatedResult::ExitCode(exit_code)
+}
+
+/// 完整清理（键盘+鼠标两侧，托盘「清理驱动残留」用）
+fn run_elevated_child() -> ElevatedResult {
+    run_elevated_child_ex(CleanupScope::Both)
+}
+
+/// 供驱动安装流程调用的鼠标侧修剪（见 [`CleanupScope`] 文档）
+pub(crate) fn trim_mouse_filter_elevated() -> ElevatedResult {
+    run_elevated_child_ex(CleanupScope::MouseOnly)
+}
+
+/// 提权子进程结果：退出码 / UAC 取消 / 启动失败
+#[derive(Debug)]
+pub(crate) enum ElevatedResult {
+    ExitCode(u32),
+    /// 用户在 UAC 确认框点了"否"
+    Cancelled,
+    Failed(String),
 }
 
 #[cfg(test)]

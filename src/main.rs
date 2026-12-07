@@ -92,9 +92,15 @@ fn main() -> Result<()> {
     }));
 
     // 清理子进程：必须在单实例检查之前拦截——托盘点「清理驱动残留」时，
-    // 本进程会以管理员身份带此参数重启自身，提权副本不应撞上单实例锁
+    // 本进程会以管理员身份带此参数重启自身，提权副本不应撞上单实例锁。
+    // --mouse-only：只修剪鼠标侧过滤器（驱动安装后的自动防呆）
     if std::env::args().any(|a| a == "--cleanup-driver") {
-        cleanup::run_standalone_child();
+        let mouse_only = std::env::args().any(|a| a == "--mouse-only");
+        cleanup::run_standalone_child(if mouse_only {
+            cleanup::CleanupScope::MouseOnly
+        } else {
+            cleanup::CleanupScope::Both
+        });
     }
 
     let instance = SingleInstance::new("nuna.exe")?;
