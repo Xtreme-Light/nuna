@@ -163,21 +163,69 @@ fn run_ui(shared: Arc<AppShared>, mode: OpenMode) -> Result<(), nwg::NwgError> {
         .size(12)
         .build(&mut ui_font)?;
     nwg::Font::set_global_default(Some(ui_font));
+    // 标题/分节标题字体：同族加粗，保持平台一致性
+    let mut bold_font = nwg::Font::default();
+    nwg::Font::builder()
+        .family("Segoe UI")
+        .size(12)
+        .weight(700)
+        .build(&mut bold_font)?;
+    let mut title_font = nwg::Font::default();
+    nwg::Font::builder()
+        .family("Segoe UI")
+        .size(14)
+        .weight(700)
+        .build(&mut title_font)?;
 
     let mut window = nwg::Window::default();
     nwg::Window::builder()
-        .size((660, 520))
-        .position((240, 180))
+        .size((672, 624))
+        .position((240, 150))
         .title("nuna 按键映射配置")
         .flags(nwg::WindowFlags::WINDOW | nwg::WindowFlags::VISIBLE)
         .build(&mut window)?;
     set_window_icons(&window);
 
+    // ── 状态头：标题 + 当前后端模式徽标（驱动/钩子），一眼可知全场景与否 ──
+    let mut title_lbl = nwg::Label::default();
+    nwg::Label::builder()
+        .text("按键映射")
+        .font(Some(&title_font))
+        .size((200, 26))
+        .position((12, 12))
+        .parent(&window)
+        .flags(nwg::LabelFlags::VISIBLE)
+        .build(&mut title_lbl)?;
+
+    let mut mode_lbl = nwg::Label::default();
+    nwg::Label::builder()
+        .text(if crate::driver_mode_active() {
+            "● 驱动模式（全场景生效）"
+        } else {
+            "○ 钩子模式（免驱动，远程/管理员窗口受限）"
+        })
+        .size((330, 22))
+        .position((324, 16))
+        .parent(&window)
+        .flags(nwg::LabelFlags::VISIBLE)
+        .build(&mut mode_lbl)?;
+
+    // ── 分节：采集 ──
+    let mut sec_capture = nwg::Label::default();
+    nwg::Label::builder()
+        .text("采集")
+        .font(Some(&bold_font))
+        .size((60, 22))
+        .position((12, 50))
+        .parent(&window)
+        .flags(nwg::LabelFlags::VISIBLE)
+        .build(&mut sec_capture)?;
+
     let mut lbl_src = nwg::Label::default();
     nwg::Label::builder()
         .text("原始键位:")
         .size((72, 22))
-        .position((12, 16))
+        .position((12, 80))
         .parent(&window)
         .flags(nwg::LabelFlags::VISIBLE)
         .build(&mut lbl_src)?;
@@ -185,8 +233,8 @@ fn run_ui(shared: Arc<AppShared>, mode: OpenMode) -> Result<(), nwg::NwgError> {
     let mut src_txt = nwg::TextInput::default();
     nwg::TextInput::builder()
         .text("（未采集）")
-        .size((330, 26))
-        .position((88, 12))
+        .size((416, 26))
+        .position((88, 76))
         .parent(&window)
         .flags(nwg::TextInputFlags::VISIBLE)
         .readonly(true)
@@ -195,8 +243,8 @@ fn run_ui(shared: Arc<AppShared>, mode: OpenMode) -> Result<(), nwg::NwgError> {
     let mut cap_src_btn = nwg::Button::default();
     nwg::Button::builder()
         .text("采集")
-        .size((90, 28))
-        .position((430, 11))
+        .size((92, 28))
+        .position((516, 75))
         .parent(&window)
         .flags(nwg::ButtonFlags::VISIBLE)
         .build(&mut cap_src_btn)?;
@@ -205,7 +253,7 @@ fn run_ui(shared: Arc<AppShared>, mode: OpenMode) -> Result<(), nwg::NwgError> {
     nwg::Label::builder()
         .text("映射为:")
         .size((72, 22))
-        .position((12, 50))
+        .position((12, 114))
         .parent(&window)
         .flags(nwg::LabelFlags::VISIBLE)
         .build(&mut lbl_dst)?;
@@ -213,8 +261,8 @@ fn run_ui(shared: Arc<AppShared>, mode: OpenMode) -> Result<(), nwg::NwgError> {
     let mut dst_txt = nwg::TextInput::default();
     nwg::TextInput::builder()
         .text("（未采集）")
-        .size((330, 26))
-        .position((88, 46))
+        .size((416, 26))
+        .position((88, 110))
         .parent(&window)
         .flags(nwg::TextInputFlags::VISIBLE)
         .readonly(true)
@@ -223,8 +271,8 @@ fn run_ui(shared: Arc<AppShared>, mode: OpenMode) -> Result<(), nwg::NwgError> {
     let mut cap_dst_btn = nwg::Button::default();
     nwg::Button::builder()
         .text("采集")
-        .size((90, 28))
-        .position((430, 45))
+        .size((92, 28))
+        .position((516, 109))
         .parent(&window)
         .flags(nwg::ButtonFlags::VISIBLE)
         .build(&mut cap_dst_btn)?;
@@ -232,18 +280,29 @@ fn run_ui(shared: Arc<AppShared>, mode: OpenMode) -> Result<(), nwg::NwgError> {
     let mut hint = nwg::Label::default();
     nwg::Label::builder()
         .text("点\"采集\"后直接按组合键（修饰键按过即计入，如按 CapsLock 后再按 C；Esc 取消）。添加后立即生效。")
-        .size((620, 20))
-        .position((12, 84))
+        .size((648, 20))
+        .position((12, 148))
         .parent(&window)
         .flags(nwg::LabelFlags::VISIBLE)
         .build(&mut hint)?;
+
+    // ── 分节：行为 ──
+    let mut sec_behavior = nwg::Label::default();
+    nwg::Label::builder()
+        .text("行为")
+        .font(Some(&bold_font))
+        .size((60, 22))
+        .position((12, 178))
+        .parent(&window)
+        .flags(nwg::LabelFlags::VISIBLE)
+        .build(&mut sec_behavior)?;
 
     // Caps 单击行为（内置映射的可配置项）：下拉框改完立即生效并保存
     let mut tap_lbl = nwg::Label::default();
     nwg::Label::builder()
         .text("Caps 单击:")
         .size((72, 22))
-        .position((12, 108))
+        .position((12, 208))
         .parent(&window)
         .flags(nwg::LabelFlags::VISIBLE)
         .build(&mut tap_lbl)?;
@@ -261,8 +320,8 @@ fn run_ui(shared: Arc<AppShared>, mode: OpenMode) -> Result<(), nwg::NwgError> {
         }
     };
     nwg::ComboBox::builder()
-        .size((200, 26))
-        .position((88, 104))
+        .size((190, 26))
+        .position((88, 204))
         .parent(&window)
         .flags(nwg::ComboBoxFlags::VISIBLE)
         .collection(vec![
@@ -278,8 +337,8 @@ fn run_ui(shared: Arc<AppShared>, mode: OpenMode) -> Result<(), nwg::NwgError> {
     let mut kb_lbl = nwg::Label::default();
     nwg::Label::builder()
         .text("生效键盘:")
-        .size((62, 22))
-        .position((300, 108))
+        .size((66, 22))
+        .position((312, 208))
         .parent(&window)
         .flags(nwg::LabelFlags::VISIBLE)
         .build(&mut kb_lbl)?;
@@ -310,8 +369,8 @@ fn run_ui(shared: Arc<AppShared>, mode: OpenMode) -> Result<(), nwg::NwgError> {
     }
     let mut kb_combo = nwg::ComboBox::<String>::default();
     nwg::ComboBox::builder()
-        .size((258, 26))
-        .position((366, 104))
+        .size((270, 26))
+        .position((382, 204))
         .parent(&window)
         .flags(nwg::ComboBoxFlags::VISIBLE)
         .collection(kb_items)
@@ -319,10 +378,29 @@ fn run_ui(shared: Arc<AppShared>, mode: OpenMode) -> Result<(), nwg::NwgError> {
         .build(&mut kb_combo)?;
     kb_combo.set_enabled(kb_combo_enabled);
 
+    // ── 分节：映射列表 ──
+    let mut sec_list = nwg::Label::default();
+    nwg::Label::builder()
+        .text("映射列表")
+        .font(Some(&bold_font))
+        .size((90, 22))
+        .position((12, 240))
+        .parent(&window)
+        .flags(nwg::LabelFlags::VISIBLE)
+        .build(&mut sec_list)?;
+    let mut sec_list_hint = nwg::Label::default();
+    nwg::Label::builder()
+        .text("首行为内置行为，不可删除")
+        .size((200, 22))
+        .position((456, 240))
+        .parent(&window)
+        .flags(nwg::LabelFlags::VISIBLE)
+        .build(&mut sec_list_hint)?;
+
     let mut list = nwg::ListView::default();
     nwg::ListView::builder()
-        .size((620, 262))
-        .position((12, 134))
+        .size((648, 276))
+        .position((12, 268))
         .parent(&window)
         .flags(nwg::ListViewFlags::VISIBLE | nwg::ListViewFlags::SINGLE_SELECTION)
         // 默认是 Simple（无列模式）：insert_column 静默无效、第二列文本不显示，
@@ -334,13 +412,13 @@ fn run_ui(shared: Arc<AppShared>, mode: OpenMode) -> Result<(), nwg::NwgError> {
     list.insert_column(nwg::InsertListViewColumn {
         index: None,
         fmt: None,
-        width: Some(300),
+        width: Some(312),
         text: Some("原始键位".to_string()),
     });
     list.insert_column(nwg::InsertListViewColumn {
         index: None,
         fmt: None,
-        width: Some(300),
+        width: Some(312),
         text: Some("映射为".to_string()),
     });
 
@@ -348,7 +426,7 @@ fn run_ui(shared: Arc<AppShared>, mode: OpenMode) -> Result<(), nwg::NwgError> {
     nwg::Button::builder()
         .text("添加映射")
         .size((110, 30))
-        .position((12, 412))
+        .position((12, 556))
         .parent(&window)
         .flags(nwg::ButtonFlags::VISIBLE)
         .build(&mut add_btn)?;
@@ -357,7 +435,7 @@ fn run_ui(shared: Arc<AppShared>, mode: OpenMode) -> Result<(), nwg::NwgError> {
     nwg::Button::builder()
         .text("删除选中")
         .size((110, 30))
-        .position((132, 412))
+        .position((134, 556))
         .parent(&window)
         .flags(nwg::ButtonFlags::VISIBLE)
         .build(&mut del_btn)?;
@@ -366,25 +444,26 @@ fn run_ui(shared: Arc<AppShared>, mode: OpenMode) -> Result<(), nwg::NwgError> {
     nwg::Button::builder()
         .text("恢复默认")
         .size((110, 30))
-        .position((252, 412))
+        .position((256, 556))
         .parent(&window)
         .flags(nwg::ButtonFlags::VISIBLE)
         .build(&mut reset_btn)?;
 
-    let mut save_btn = nwg::Button::default();
+    // 显性关闭出口（自动生效后"保存并应用"已无实义，撤下换成关闭）
+    let mut close_btn = nwg::Button::default();
     nwg::Button::builder()
-        .text("保存并应用")
-        .size((130, 30))
-        .position((502, 412))
+        .text("关闭")
+        .size((100, 30))
+        .position((560, 556))
         .parent(&window)
         .flags(nwg::ButtonFlags::VISIBLE)
-        .build(&mut save_btn)?;
+        .build(&mut close_btn)?;
 
     let mut status = nwg::Label::default();
     nwg::Label::builder()
         .text("")
-        .size((620, 24))
-        .position((12, 452))
+        .size((648, 24))
+        .position((12, 592))
         .parent(&window)
         .flags(nwg::LabelFlags::VISIBLE)
         .build(&mut status)?;
@@ -507,9 +586,8 @@ fn run_ui(shared: Arc<AppShared>, mode: OpenMode) -> Result<(), nwg::NwgError> {
                     st.rows = mapping::default_mappings();
                     refresh_list(&list, &st.rows, current_tap(&shared));
                     status.set_text(&apply_status(&shared, &st.rows, "已恢复默认键位"));
-                } else if handle == save_btn {
-                    let st = state.borrow();
-                    status.set_text(&apply_status(&shared, &st.rows, "已保存并应用"));
+                } else if handle == close_btn {
+                    nwg::stop_thread_dispatch();
                 }
             }
             Event::OnComboxBoxSelection => {

@@ -45,6 +45,10 @@ enum UserEvent {
 }
 
 /// 初始化系统托盘（阻塞运行事件循环，用户点退出后返回）
+#[expect(
+    clippy::too_many_lines,
+    reason = "托盘构建：菜单项声明与事件分支按菜单结构成对出现，拆分会割裂构建流程（与 run_ui 同例）"
+)]
 pub fn init_tray(exit_tx: Sender<()>, shared: Arc<AppShared>) -> Result<()> {
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
 
@@ -63,9 +67,20 @@ pub fn init_tray(exit_tx: Sender<()>, shared: Arc<AppShared>) -> Result<()> {
             .expect("MenuEvent接收失败");
     }));
 
-    // 创建菜单
+    // 创建菜单（工业实用风分组：状态 → 高频操作 → 开关 → 驱动 → 其余 → 退出）
     let tray_menu = Menu::new();
-    let config_i = MenuItem::with_id("config", "按键配置", true, None);
+    // 状态标识（禁用项 = 纯展示）：驱动模式 ● / 钩子模式 ○
+    let mode_i = MenuItem::with_id(
+        "mode",
+        if crate::driver_mode_active() {
+            "● 驱动模式（全场景生效）"
+        } else {
+            "○ 钩子模式（免驱动）"
+        },
+        false, // 禁用：仅作状态展示，不可点击
+        None,
+    );
+    let config_i = MenuItem::with_id("config", "按键配置…", true, None);
     // 勾选态与注册表实际状态同步；切换后若写注册表失败会回滚勾选
     let autostart_i = CheckMenuItem::with_id(
         "autostart",
@@ -74,18 +89,30 @@ pub fn init_tray(exit_tx: Sender<()>, shared: Arc<AppShared>) -> Result<()> {
         crate::autostart::is_enabled(),
         None,
     );
-    let install_driver_i = MenuItem::with_id("install_driver", "安装全场景驱动…", true, None);
+    let install_driver_i = MenuItem::with_id(
+        "install_driver",
+        if crate::driver_mode_active() {
+            "重装全场景驱动…"
+        } else {
+            "安装全场景驱动…（远程/管理员窗口）"
+        },
+        true,
+        None,
+    );
     let cleanup_i = MenuItem::with_id("cleanup", "清理驱动残留", true, None);
+    let update_i = MenuItem::with_id("update", "检查更新…", true, None);
     let quit_i = MenuItem::with_id("quit", "退出", true, None);
     tray_menu.append_items(&[
+        &mode_i,
+        &PredefinedMenuItem::separator(),
         &config_i,
         &PredefinedMenuItem::separator(),
         &autostart_i,
+        &PredefinedMenuItem::separator(),
         &install_driver_i,
         &cleanup_i,
         &PredefinedMenuItem::separator(),
-        &quit_i,
-        &PredefinedMenuItem::separator(),
+        &update_i,
         &PredefinedMenuItem::about(
             Some("关于nuna"),
             Some(AboutMetadata {
@@ -97,6 +124,8 @@ pub fn init_tray(exit_tx: Sender<()>, shared: Arc<AppShared>) -> Result<()> {
                 ..Default::default()
             }),
         ),
+        &PredefinedMenuItem::separator(),
+        &quit_i,
     ])?;
 
     let mut tray_icon = None;
@@ -158,6 +187,9 @@ pub fn init_tray(exit_tx: Sender<()>, shared: Arc<AppShared>) -> Result<()> {
                 } else if event.id == cleanup_i.id() {
                     // 流程含确认弹窗 + UAC + 等子进程 + 结果弹窗，放独立线程避免卡住托盘
                     std::thread::spawn(crate::cleanup::cleanup_flow);
+                } else if event.id == update_i.id() {
+                    // 含联网等待与结果弹窗，放独立线程避免卡住托盘
+                    std::thread::spawn(crate::update::check_flow);
                 }
             }
 

@@ -21,6 +21,7 @@ mod engine;
 mod keys;
 mod mapping;
 mod tray;
+mod update;
 
 // 导入所需的外部库和模块
 use crate::mapping::KeyMapping;
@@ -31,7 +32,7 @@ use kanata_interception::Interception;
 use log::LevelFilter;
 use simplelog::{ColorChoice, CombinedLogger, ConfigBuilder, TermLogger, TerminalMode};
 use single_instance::SingleInstance;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use windows::core::PCWSTR;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -162,6 +163,9 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    // 启动后静默自动检查更新（仅发现新版本才弹窗，失败只记日志）
+    update::spawn_auto_check();
+
     // 初始化系统托盘（主线程阻塞在事件循环，直到用户点退出）。
     // 无论托盘正常返回还是初始化失败，都先收尾后端线程再退出
     let tray_result = init_tray(exit_tx, shared);
@@ -175,6 +179,14 @@ fn main() -> Result<()> {
     }
 }
 
+/// 当前后端是否为驱动模式（启动时由 `select_and_spawn_backend` 探测写入；
+/// 驱动安装需重启才会切换，运行期不变——托盘/配置窗口的状态标识读它）
+static DRIVER_MODE: AtomicBool = AtomicBool::new(false);
+
+pub fn driver_mode_active() -> bool {
+    DRIVER_MODE.load(Ordering::Relaxed)
+}
+
 /// 探测并启动输入后端：驱动可用走驱动模式，否则回落 LLHOOK。
 /// `exit_rx` 供驱动模式线程轮询退出信号（托盘点退出时发送）
 fn select_and_spawn_backend(
@@ -185,6 +197,7 @@ fn select_and_spawn_backend(
     // 真正的驱动上下文由后端线程重新创建
     if Interception::new().is_some() {
         log::info!("检测到 Interception 驱动，使用驱动模式（全场景）");
+        DRIVER_MODE.store(true, Ordering::Relaxed);
         let thread_shared = Arc::clone(shared);
         let handle = std::thread::spawn(move || {
             if let Err(e) = engine::interception::run(&exit_rx, &thread_shared) {
